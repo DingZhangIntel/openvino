@@ -5,6 +5,7 @@
 #include "moe_infer_utils.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <iostream>
@@ -194,6 +195,22 @@ void set_tensor_optimized(ov::SoPtr<ov::IAsyncInferRequest> request,
     size_t tensor_bytes = tensor_impl->get_byte_size();
 
     if (tensor_bytes <= SMALL_TENSOR_THRESHOLD_BYTES) {
+#ifdef NPU_PLUGIN_DEVELOPER_BUILD
+        static const bool force_binding = [] {
+            const char* value = std::getenv("OPENVINO_NPUW_MOE_FORCE_BIND_SMALL");
+            if (value == nullptr || std::strcmp(value, "NO") == 0) {
+                return false;
+            }
+            OPENVINO_ASSERT(std::strcmp(value, "YES") == 0,
+                            "OPENVINO_NPUW_MOE_FORCE_BIND_SMALL must be YES or NO");
+            LOG_INFO("Diagnostic: binding small MoE closure tensors instead of copying");
+            return true;
+        }();
+        if (force_binding) {
+            request->set_tensor(iport, tensor_impl);
+            return;
+        }
+#endif
         // Small tensor: direct copy to avoid set_tensor overhead (~0.65ms per call)
         // Copy is faster for small tensors due to avoiding NPU plugin overhead
         auto clparam = request->get_tensor(iport);
