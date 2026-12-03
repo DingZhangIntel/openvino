@@ -28,6 +28,8 @@ void copy_columns_by_row_chunks(ov::SoPtr<ov::ITensor> src, ov::SoPtr<ov::ITenso
 
 void copy_to_left(const ov::SoPtr<ov::ITensor>& src, const ov::SoPtr<ov::ITensor>& dst);
 
+void pad_and_copy_to_right(const ov::SoPtr<ov::ITensor>& src, const ov::SoPtr<ov::ITensor>& dst);
+
 void copy_tensor_by_dim(ov::SoPtr<ov::ITensor> src_tensor,
                         ov::SoPtr<ov::ITensor> dst_tensor,
                         uint32_t kv_dim_src,
@@ -41,7 +43,11 @@ std::optional<ov::Output<const ov::Node>> find_port_by_name(const std::vector<ov
 std::optional<ov::Output<const ov::Node>> find_port_by_names(const std::vector<ov::Output<const ov::Node>>& ports,
                                                              const std::unordered_set<std::string>& names);
 
-void pad_position_ids(const ov::SoPtr<ov::ITensor>& padded_position_ids, const ov::SoPtr<ov::ITensor>& position_ids);
+void pad_position_ids(const ov::SoPtr<ov::ITensor>& padded_position_ids,
+                      const ov::SoPtr<ov::ITensor>& position_ids,
+                      bool right_align = false);
+
+void clear_position_ids_tail(const ov::SoPtr<ov::ITensor>& position_ids, size_t valid_tokens);
 
 // Copy chunk_tokens from src starting at src_offset_tokens into dst, left-aligned on seq_len dim.
 // Trailing bytes in dst are left unchanged.

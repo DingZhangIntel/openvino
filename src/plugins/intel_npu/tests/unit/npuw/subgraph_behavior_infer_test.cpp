@@ -1099,4 +1099,81 @@ TEST_F(SubgraphBehaviorInferTest, PyramidSelectionFollowsHistorySizeStateSetThro
     EXPECT_FALSE(executed(largest));
 }
 
+TEST_F(SubgraphBehaviorInferTest, PyramidPresentBeforePastStagesTheTailMaskAndClearsPadding) {
+    auto model = ov::test::npuw::build_dynamic_attention_llm_model();
+    ov::npuw::util::OptimizeValueTensors(true).run_on_model(model);
+    ov::npuw::RedirectNewKvToOutput().run_on_model(model);
+
+    auto evaluation = std::make_shared<EvaluationLog>();
+    auto plugin = std::make_shared<TestPlugin>();
+    auto core = make_core(plugin, true, evaluation);
+    plugin->set_core(core);
+    auto props = base_props();
+    props["NPUW_ATTN"] = std::string("PYRAMID");
+    props["NPUW_FALLBACK_EXEC"] = std::string("NO");
+    auto compiled = std::make_shared<ov::npuw::CompiledModel>(model, plugin, props);
+
+    ov::npuw::compiled::PyramidAttention* pyramid = nullptr;
+    for (auto& desc : compiled->m_compiled_submodels) {
+        if (auto* candidate = ov::npuw::attn::get_compiled_pyramid(desc.pipeline.context)) {
+            candidate->_data_left_aligned = true;
+            pyramid = candidate;
+        }
+    }
+    ASSERT_NE(pyramid, nullptr);
+    ASSERT_EQ(pyramid->original_query_length, 4u);
+    auto request = compiled->create_infer_request();
+    for (const auto& input : compiled->inputs()) {
+        ov::Tensor tensor(input.get_element_type(), input.get_shape());
+        std::memset(tensor.data(), 0, tensor.get_byte_size());
+        if (input.get_names().count("attention_mask")) {
+            auto* values = tensor.data<int64_t>();
+            values[0] = values[1] = values[tensor.get_size() - 4] = values[tensor.get_size() - 3] = 1;
+        }
+        if (input.get_names().count("position_ids")) {
+            tensor.data<int64_t>()[0] = 2;
+            tensor.data<int64_t>()[1] = 3;
+        }
+        request->set_tensor(input, ov::get_tensor_impl(tensor));
+    }
+    for (const auto& state : request->query_state()) {
+        if (state->get_name() == ov::npuw::HistorySizeState::name) {
+            ov::Tensor history(ov::element::i64, ov::Shape{1});
+            history.data<int64_t>()[0] = 2;
+            state->set_state(ov::get_tensor_impl(history));
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(evaluation->mutex);
+        evaluation->executions.clear();
+    }
+    ASSERT_NO_THROW(request->infer());
+
+    size_t selected = pyramid->_compiled_models.size();
+    const ov::ISyncInferRequest* target = nullptr;
+    for (size_t index = 0; index < pyramid->_compiled_models.size(); ++index) {
+        const auto found = evaluation->executions.find(pyramid->_compiled_models[index]._ptr.get());
+        if (found != evaluation->executions.end() && !found->second.empty()) {
+            selected = index;
+            target = found->second.back();
+            break;
+        }
+    }
+    ASSERT_NE(target, nullptr);
+    const auto& port = pyramid->_compiled_models[selected]->inputs()[pyramid->mask_idx_local_at(selected)];
+    const auto mask = target->get_tensor(port);
+    const size_t width = mask->get_shape().back();
+    ASSERT_GE(width, 8u);
+    const auto* values = mask->data<const float>();
+    EXPECT_EQ(values[0], 0.f);
+    EXPECT_LT(values[1], 0.f);
+    EXPECT_LT(values[2], 0.f);
+    EXPECT_LT(values[3], 0.f);
+    EXPECT_EQ(values[4], 0.f);
+    EXPECT_EQ(values[5], 0.f);
+    for (size_t index = 6; index < width; ++index) {
+        EXPECT_LT(values[index], 0.f) << "mask column " << index;
+    }
+}
+
 }  // namespace

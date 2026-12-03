@@ -1046,7 +1046,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     } else {
         LOG_DEBUG("Adding position_ids input in case it doesn't exist in model: LFM-2 case.");
         ov::npuw::AddPositionIdsParam().run_on_model(kvcache_model);
-        if (!m_use_chunk_prefill && !m_attention_mask_is_4d_float) {
+        if (!m_attention_mask_is_4d_float) {
             LOG_DEBUG("Right-align attention_mask slice for Conv operations: LFM-2 case.");
             ov::npuw::RightAlignMaskSliceForConv().run_on_model(kvcache_model);
         }
@@ -1079,12 +1079,7 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     ov::npuw::log_detected_masks(kvcache_model);
 
     const bool is_per_layer_inputs_model = has_per_layer_inputs(kvcache_model);
-    // Gemma-4 E2B/E4B cross-group KV sharing models benefit from shrinking the SWA KV cache.
-    // Runtime Gather propagation remains gated below until it reaches the KV-shared tail.
     if (is_per_layer_inputs_model) {
-        // SWA shrink is incompatible with prefix caching and multi-token generation (e.g.
-        // speculative decoding) and with the 4D float attention_mask. When it applies, continuous
-        // prefill is resolved off.
         const bool swa_shrink_compatible =
             !m_enable_prefix_caching && max_generation_token_len == 1 && !m_attention_mask_is_4d_float;
         if (swa_shrink_compatible && !m_cfg.has<::intel_npu::NPUW_LLM_ENABLE_SWA_KV_CACHE_SHRINK>()) {
@@ -1092,7 +1087,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
             LOG_INFO("Gemma-4 cross-group KV model: auto-enabling NPUW_LLM_ENABLE_SWA_KV_CACHE_SHRINK");
         }
     }
-
     // Two mutually-exclusive ways to handle sliding-window attention (SWA) layers:
     //  - PatchSlidingWindowMask (default): only fixes up the attention mask for correctness;
     //    the KV cache still keeps the full context (no memory/perf savings).
@@ -1100,12 +1094,11 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     //    manages it as a sliding buffer at runtime for better memory/perf.
     if (!m_is_whisper && !m_attention_mask_is_4d_float &&
         !m_cfg.get<::intel_npu::NPUW_LLM_ENABLE_SWA_KV_CACHE_SHRINK>()) {
-        LOG_DEBUG("Try patch sliding window attention mask (Phi-3, Gemma-2, Gemma-3, Gemma-4), if it exists.");
+        LOG_DEBUG("Try patch sliding window attention mask, if it exists.");
         ov::npuw::PatchSlidingWindowMask().run_on_model(kvcache_model);
     } else if (m_attention_mask_is_4d_float) {
         LOG_DEBUG("Skipping PatchSlidingWindowMask for 4D float attention_mask mode.");
     }
-
     if (m_cfg.get<::intel_npu::NPUW_LLM_OPTIMIZE_LINCACHE_LAYOUT>()) {
         // Applied once before the prefill model and the generate variants are cloned, so all of
         // them share the conv state layout that the byte-wise present -> past copy relies on.
@@ -1122,11 +1115,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
     LOG_DEBUG("Creating prefill model as clone of transformed kvcache one.");
     auto prefill_model = kvcache_model->clone();
     prefill_model->set_friendly_name(kvcache_model->get_friendly_name() + "_prefill");
-
-    if (m_use_chunk_prefill && !m_is_embedding) {
-        LOG_DEBUG("Right-align attention_mask slice for Conv operations in generate model: LFM-2 case.");
-        ov::npuw::RightAlignMaskSliceForConv().run_on_model(kvcache_model);
-    }
 
     m_kvcache_desc =
         KVCacheDesc{max_prompt_len, max_prompt_len + min_response_len, 0u, seq_len_dim, max_generation_token_len};
@@ -1252,14 +1240,6 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
                                    m_kvcache_desc.max_generation_token_len,
                                    LLMCompiledModel::layer_names::output_embeds)
             .run_on_model(prefill_model);
-        if (m_kvcache_desc.max_generation_token_len > 1u) {
-            for (auto& generate_variant : generate_model_variants) {
-                ov::npuw::SelectLastLogits(axes.batch,
-                                           m_kvcache_desc.max_generation_token_len,
-                                           LLMCompiledModel::layer_names::output_embeds)
-                    .run_on_model(generate_variant);
-            }
-        }
         if (propagate_logits_gather) {
             ov::npuw::PropagateLogitsGatherUp().run_on_model(prefill_model);
         }
@@ -1267,15 +1247,9 @@ ov::npuw::LLMCompiledModel::LLMCompiledModel(const std::shared_ptr<ov::Model>& m
         ov::npuw::ReshapeSlicedHeadToStatic(axes.batch, m_kvcache_desc.max_generation_token_len)
             .run_on_model(lm_head_model);
     } else if (supports_logits_selection) {
-        LOG_DEBUG("Select left-aligned logits rows for prefill and generate.");
+        LOG_DEBUG("Select left-aligned logits rows for prefill.");
         ov::npuw::SelectLastLogits(axes.batch, m_kvcache_desc.max_generation_token_len, "logits")
             .run_on_model(prefill_model);
-        if (m_kvcache_desc.max_generation_token_len > 1u) {
-            for (auto& generate_variant : generate_model_variants) {
-                ov::npuw::SelectLastLogits(axes.batch, m_kvcache_desc.max_generation_token_len, "logits")
-                    .run_on_model(generate_variant);
-            }
-        }
         if (propagate_logits_gather) {
             ov::npuw::PropagateLogitsGatherUp().run_on_model(prefill_model);
         }

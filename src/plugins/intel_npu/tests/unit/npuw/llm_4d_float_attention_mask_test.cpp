@@ -381,7 +381,7 @@ TEST_P(LLM4DFloatAttentionMaskByTypeTest, GenerateSplitsTheMaskIntoPastAndCurren
 }
 
 // With several current tokens, each row has its own past and current columns,
-// and the rows after them stay fully masked.
+// and the rows before them stay fully masked.
 TEST_P(LLM4DFloatAttentionMaskByTypeTest, GenerateStagesEveryRowOfAWindowOfSeveralTokens) {
     // NPUW rounds a generation window above 1 up to a multiple of 8.
     constexpr size_t kWindow = 8;
@@ -399,15 +399,14 @@ TEST_P(LLM4DFloatAttentionMaskByTypeTest, GenerateStagesEveryRowOfAWindowOfSever
         const size_t width = staged->get_shape()[3];
         ASSERT_EQ(staged->get_shape(), (ov::Shape{1, 1, kWindow, width}));
         expect_cells(staged, [&](size_t row, size_t column) {
-            if (row >= tokens) {
+            if (row < kWindow - tokens) {
                 return masked;
             }
+            const auto source_row = row - (kWindow - tokens);
             if (column < kPromptLen) {
-                return marker(row, column);
+                return marker(source_row, column);
             }
-            return column >= width - kWindow && column < width - kWindow + tokens
-                       ? marker(row, kPromptLen + column - (width - kWindow))
-                       : masked;
+            return column >= width - tokens ? marker(source_row, kPromptLen + column - (width - tokens)) : masked;
         });
     }
 }
