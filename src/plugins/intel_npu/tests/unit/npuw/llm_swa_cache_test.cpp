@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <regex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -50,6 +51,11 @@ struct LLMSwaCacheTestAccess {
 
     static ov::SoPtr<ov::ITensor> prefill_past(Request& req, const std::string& name) {
         return req.m_prefill_request->get_tensor(req.m_prefill_in_ports.at(name));
+    }
+
+    static ov::SoPtr<ov::ITensor> prefill_present(Request& req, const std::string& name) {
+        const auto output_name = std::regex_replace(name, std::regex("past_key_values"), "present");
+        return req.m_prefill_request->get_tensor(req.m_prefill_out_ports.at(output_name));
     }
 
     static ov::SoPtr<ov::ITensor> generate_past(Request& req, const std::string& name) {
@@ -329,6 +335,40 @@ TEST_F(LLMSwaCacheTest, ChunkedPrefillUpdatesWindowAndHandsOffToGenerate) {
         auto expected_new_token = std::vector<uint8_t>(new_token->get_byte_size(), 1u);
         EXPECT_EQ(materialize_bytes(new_token), expected_new_token)
             << name << " (appended by update_generate from the generate model's own first call)";
+    }
+}
+
+TEST_F(LLMSwaCacheTest, PartialAndWholePrefillHandoffUsesTheValidPresentPrefix) {
+    for (const bool chunked : {false, true}) {
+        SCOPED_TRACE(chunked ? "chunked" : "whole");
+        init(chunked ? ov::AnyMap{{"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                                  {"NPUW_LLM_PREFILL_CHUNK_SIZE", std::to_string(kChunkSize)}}
+                     : ov::AnyMap{{"NPUW_LLM_PREFILL_HINT", "STATIC"}});
+        constexpr uint32_t tail_tokens = 3;
+        const uint32_t history_tokens = chunked ? static_cast<uint32_t>(kChunkSize) : 0u;
+        const uint32_t prompt_len = history_tokens + tail_tokens;
+        run_prefill(prompt_len);
+        const auto& desc = LLMSwaCacheTestAccess::desc(*m_request);
+        const auto& names = LLMSwaCacheTestAccess::swa_past_names(*m_request);
+        ASSERT_FALSE(names.empty());
+        for (const auto& name : names) {
+            const auto dim = LLMSwaCacheTestAccess::kv_dim(*m_request, name, desc.v_tensors_transposed_pre);
+            const auto present = LLMSwaCacheTestAccess::prefill_present(*m_request, name);
+            std::memset(present->data(), 9, present->get_byte_size());
+            const auto valid = ov::npuw::util::make_tensor_slice(present, dim, 0u, tail_tokens);
+            ov::Tensor values(valid->get_element_type(), valid->get_shape());
+            std::memset(values.data(), 5, values.get_byte_size());
+            ov::get_tensor_impl(values)->copy_to(valid._ptr);
+        }
+        run_generate_step(prompt_len);
+        for (const auto& name : names) {
+            const auto dim = LLMSwaCacheTestAccess::kv_dim(*m_request, name, desc.v_tensors_transposed_gen);
+            const auto past = LLMSwaCacheTestAccess::generate_past(*m_request, name);
+            const auto tail = ov::npuw::util::make_tensor_slice(past, dim, history_tokens, prompt_len);
+            EXPECT_EQ(materialize_bytes(tail), std::vector<uint8_t>(tail->get_byte_size(), 5u)) << name;
+            const auto generated = ov::npuw::util::make_tensor_slice(past, dim, prompt_len, prompt_len + 1u);
+            EXPECT_EQ(materialize_bytes(generated), std::vector<uint8_t>(generated->get_byte_size(), 1u)) << name;
+        }
     }
 }
 

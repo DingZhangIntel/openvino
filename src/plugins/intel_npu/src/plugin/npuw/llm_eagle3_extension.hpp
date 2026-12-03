@@ -33,7 +33,8 @@ bool matchEagle3TreeMaskString(const std::string& input);
 
 namespace util {
 void pad_eagle3_hidden_state(const ov::SoPtr<ov::ITensor>& hidden_state,
-                             const ov::SoPtr<ov::ITensor>& padded_hidden_state);
+                             const ov::SoPtr<ov::ITensor>& padded_hidden_state,
+                             bool right_align = false);
 void copy_eagle3_chunk_output(const ov::SoPtr<ov::ITensor>& chunk_output,
                               const ov::SoPtr<ov::ITensor>& accumulated_output,
                               uint32_t chunk_token_count,
@@ -188,7 +189,8 @@ public:
 
     // Prepare Eagle3 new input tensors (hidden_states)
     void prepare_inputs(const std::shared_ptr<ov::IAsyncInferRequest>& request,
-                        const std::unordered_map<std::string, ov::Output<const ov::Node>>& in_ports);
+                        const std::unordered_map<std::string, ov::Output<const ov::Node>>& in_ports,
+                        bool right_align = false);
 
     // Prepare Eagle3 new input tensors for chunked prefill
     void prepare_inputs_for_chunk(const std::shared_ptr<ov::IAsyncInferRequest>& request,

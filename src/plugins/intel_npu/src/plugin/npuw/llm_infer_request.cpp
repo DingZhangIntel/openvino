@@ -244,15 +244,16 @@ void stage_additive_attention_mask_for_generate(const ov::SoPtr<ov::ITensor>& at
                     ".");
 
     fill_additive_attention_mask(kv_attn_mask);
+    const size_t query_offset = kv_attn_mask_shape[2] - query_len;
     if (past_len > 0) {
-        copy_additive_attention_block(attention_mask, kv_attn_mask, 0, 0, 0, 0, query_len, past_len);
+        copy_additive_attention_block(attention_mask, kv_attn_mask, 0, 0, query_offset, 0, query_len, past_len);
     }
     copy_additive_attention_block(attention_mask,
                                   kv_attn_mask,
                                   0,
                                   past_len,
-                                  0,
-                                  dest_past_capacity,
+                                  query_offset,
+                                  kv_attn_mask_shape[3] - query_len,
                                   query_len,
                                   query_len);
 }
@@ -301,16 +302,14 @@ void stage_binary_attention_mask_for_generate(const ov::SoPtr<ov::ITensor>& atte
                         input_tokens_len,
                         " current); truncating it would drop context.");
     }
-    OPENVINO_ASSERT(attention_mask->get_size() >= used_mask_len,
-                    "Attention mask does not cover the current tokens: expected at least ",
-                    used_mask_len,
-                    " entries, got ",
-                    attention_mask->get_size(),
-                    ".");
-    std::copy_n(attention_mask->data<int64_t>(), used_mask_len, kv_attn_mask->data<int64_t>());
-    if (used_mask_len < kv_attn_mask->get_size()) {
-        std::fill_n(kv_attn_mask->data<int64_t>() + used_mask_len, kv_attn_mask->get_size() - used_mask_len, 0);
+    std::copy_n(attention_mask->data<int64_t>(), past_len, kv_attn_mask->data<int64_t>());
+    if (past_len < dest_past_capacity) {
+        std::fill_n(kv_attn_mask->data<int64_t>() + past_len, dest_past_capacity - past_len, 0);
     }
+    if (input_tokens_len < max_generation_token_len) {
+        std::fill_n(kv_attn_mask->data<int64_t>() + dest_past_capacity, max_generation_token_len - input_tokens_len, 0);
+    }
+    std::fill_n(kv_attn_mask->data<int64_t>() + kv_attn_mask->get_size() - input_tokens_len, input_tokens_len, 1);
 }
 
 void check_tensor_shape_compatibility(const ov::Shape& state_tensor_shape,
@@ -613,11 +612,6 @@ ov::npuw::LLMInferRequest::LLMInferRequest(const std::shared_ptr<ov::npuw::LLMCo
     if (const auto selection_port = m_prefill_in_ports.find(ov::npuw::util::kLogitsSelectionIndicesParamName);
         selection_port != m_prefill_in_ports.end()) {
         m_prefill_logits_selection_port = selection_port->second;
-    }
-
-    set_past_len(m_prefill_request, m_prefill_in_ports, 0u);
-    for (const auto& request : m_generate_requests) {
-        set_past_len(request, m_generate_variant_in_ports.at(request), 0u);
     }
 
     // NOTE: Granite-4.0-h-micro uses no Positional Encoding, it doesn't need it because
@@ -987,7 +981,6 @@ void ov::npuw::LLMInferRequest::zero_prefill_staging() {
     if (m_prefill_logits_selection_port) {
         uu::fill_tensor<int64_t>(m_prefill_request->get_tensor(*m_prefill_logits_selection_port), 0);
     }
-    set_past_len(m_prefill_request, m_prefill_in_ports, 0u);
 
     // Gemma4: Clear per_layer_inputs if present
     if (auto per_layer_port = m_prefill_in_ports.find(layer_names::per_layer_inputs);
@@ -1161,7 +1154,8 @@ void ov::npuw::LLMInferRequest::update_kvcache_for(
         uint32_t src_seq_len = static_cast<uint32_t>(src_tensor->get_shape()[kv_dim]);
         OPENVINO_ASSERT(num_tokens <= src_seq_len);
         if (src_seq_len > num_tokens) {
-            auto src_slice = uu::make_tensor_slice(src_tensor, kv_dim, 0u, num_tokens);
+            const uint32_t src_start = request == m_prefill_request ? 0u : src_seq_len - num_tokens;
+            auto src_slice = uu::make_tensor_slice(src_tensor, kv_dim, src_start, src_start + num_tokens);
             uu::copy_tensor_by_dim(src_slice, dst_slice, kv_dim, kv_dim);
         } else {
             uu::copy_tensor_by_dim(src_tensor, dst_slice, kv_dim, kv_dim);
@@ -1325,11 +1319,11 @@ void LLMInferRequest::accumulate_other_chunked_outputs(uint32_t start_offset,
         OPENVINO_ASSERT(chunk_shape[dim] <= full_shape[dim],
                         "Sequence length of chunk tensor must be <= sequence length of full tensor.");
 
-        // The chunk_tensor is right-aligned with padding on the left.
         const uint32_t chunk_seq_len = static_cast<uint32_t>(chunk_shape[dim]);
-        const uint32_t chunk_start_offset = chunk_seq_len - chunk_token_count;
+        OPENVINO_ASSERT(chunk_token_count <= chunk_seq_len, "Chunk token count exceeds the output sequence length.");
+        const uint32_t chunk_start_offset = 0u;
         auto chunk_tensor_slice =
-            util::make_tensor_slice(chunk_tensor, static_cast<uint32_t>(dim), chunk_start_offset, chunk_seq_len);
+            util::make_tensor_slice(chunk_tensor, static_cast<uint32_t>(dim), chunk_start_offset, chunk_token_count);
 
         // Accumulating the full tensor preserving the left padding.
         // Starting with the offset that is the max_seq_len - real input_prompt_len,
@@ -1347,7 +1341,7 @@ void LLMInferRequest::accumulate_other_chunked_outputs(uint32_t start_offset,
 
         chunk_tensor_slice->copy_to(full_tensor_slice._ptr);
 
-        LOG_VERB("Copied chunk [" << chunk_start_offset << ":" << chunk_seq_len << "] to position ["
+        LOG_VERB("Copied chunk [" << chunk_start_offset << ":" << chunk_token_count << "] to position ["
                                   << full_tensor_slice_begin << ":" << full_tensor_slice_end << "], "
                                   << chunk_token_count << " tokens");
     }
@@ -1398,6 +1392,9 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
     }
 
     auto& kvcache_desc = m_npuw_llm_compiled_model->m_kvcache_desc;
+    OPENVINO_ASSERT(attn_mask_in_tensor->get_size() >= chunk_prompt_len,
+                    "Prefill attention mask is shorter than the compiled chunk size.");
+    const auto chunk_mask_offset = attn_mask_in_tensor->get_size() - chunk_prompt_len;
 
     uint64_t remaining_prompts = input_prompt_len;
 
@@ -1442,10 +1439,14 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
                 cache_context.restore_prefix_cache = false;
             }
 
-            // Append the present chunk to the attention mask initialized for this prefill.
             std::copy_n(attention_mask->data<int64_t>() + kvcache_desc.num_stored_tokens,
                         current_prompts_len,
-                        attn_mask_in_tensor->data<int64_t>() + kvcache_desc.num_stored_tokens);
+                        attn_mask_in_tensor->data<int64_t>() + chunk_mask_offset);
+            if (current_prompts_len < chunk_prompt_len) {
+                std::fill_n(attn_mask_in_tensor->data<int64_t>() + chunk_mask_offset + current_prompts_len,
+                            chunk_prompt_len - current_prompts_len,
+                            int64_t{0});
+            }
 
             // Caller tensors hold only the delta during a continued prefill, so they are
             // indexed relative to the absolute base the continuation started at. The
@@ -1466,7 +1467,9 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
                 // NB: Regular LLM uses 2D position_ids [BATCH, SEQ_LEN], Qwen2.5 VL/Omni, Qwen3.5 VL use 3D
                 // position_ids [3, BATCH, SEQ_LEN] Copy postion ids with considering the 3D position_ids The caller
                 // tensor is delta-relative during a continued prefill.
-                ov::npuw::util::fill_tensor<int64_t>(pos_ids_in_tensor, 0);
+                if (current_prompts_len < chunk_prompt_len) {
+                    ov::npuw::util::clear_position_ids_tail(pos_ids_in_tensor, current_prompts_len);
+                }
                 auto last_dim = position_ids->get_shape().size() - 1;
                 const uint32_t pos_src_offset = kvcache_desc.num_stored_tokens - m_continued_prefill_base;
                 auto actual_position_ids_slice =
@@ -1556,7 +1559,6 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
 
             // Prepare KV blocks or bind memory for this chunk via strategy.
             m_kvcache_strategy->on_prefill_chunk_begin(static_cast<uint32_t>(current_prompts_len));
-            set_past_len(m_prefill_request, m_prefill_in_ports, kvcache_desc.num_stored_tokens);
         });
 
         m_llm_profile["1/prefill:3b.infer"].record([&]() {
@@ -1564,6 +1566,9 @@ void ov::npuw::LLMInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITensor> inp
         });
 
         m_llm_profile["1/prefill:3c.post_chunk"].record([&]() {
+            std::copy_n(attn_mask_in_tensor->data<int64_t>() + chunk_mask_offset,
+                        current_prompts_len,
+                        attn_mask_in_tensor->data<int64_t>() + kvcache_desc.num_stored_tokens);
             accumulate_other_chunked_outputs(start_offset,
                                              static_cast<uint32_t>(current_prompts_len),
                                              kvcache_desc.num_stored_tokens - other_outs_accum_base,
@@ -1702,40 +1707,6 @@ void ov::npuw::LLMInferRequest::set_logits_selection_indices(
     for (uint32_t index = 0; index < selected_token_count; ++index) {
         data[index] = std::max<int64_t>(0, static_cast<int64_t>(valid_token_count) - selected_token_count + index);
     }
-}
-
-void ov::npuw::LLMInferRequest::set_past_len(const std::shared_ptr<ov::IAsyncInferRequest>& request,
-                                             const PortsMap& ports,
-                                             uint32_t past_len) const {
-    const auto port = ports.find(ov::npuw::util::kPastLenParamName);
-    if (port == ports.end()) {
-        return;
-    }
-
-    const auto tensor = request->get_tensor(port->second);
-    OPENVINO_ASSERT(tensor->get_element_type() == ov::element::i64 && tensor->get_shape().empty(),
-                    "past_len must be a scalar i64 tensor.");
-
-    const auto input_ids_port = ports.find(m_input_ids_name);
-    const auto attention_mask_port = ports.find(layer_names::attention_mask);
-    OPENVINO_ASSERT(input_ids_port != ports.end() && attention_mask_port != ports.end(),
-                    "Runtime past-length model must expose input IDs and attention mask ports.");
-    const auto input_shape = request->get_tensor(input_ids_port->second)->get_shape();
-    const auto mask_shape = request->get_tensor(attention_mask_port->second)->get_shape();
-    OPENVINO_ASSERT(input_shape.size() > layer_ids::INPUT_IDS_SEQ_LEN_DIM && !mask_shape.empty(),
-                    "Runtime past-length model has unsupported input or attention-mask shape.");
-    const size_t static_query_length = input_shape[layer_ids::INPUT_IDS_SEQ_LEN_DIM];
-    const size_t static_kv_capacity = mask_shape.back();
-    OPENVINO_ASSERT(static_cast<size_t>(past_len) <= static_kv_capacity &&
-                        static_query_length <= static_kv_capacity - static_cast<size_t>(past_len),
-                    "past_len + static query length exceeds the compiled KV capacity: ",
-                    past_len,
-                    " + ",
-                    static_query_length,
-                    " > ",
-                    static_kv_capacity,
-                    ".");
-    tensor->data<int64_t>()[0] = static_cast<int64_t>(past_len);
 }
 
 void ov::npuw::LLMInferRequest::sync_longrope_mode(const std::shared_ptr<ov::IAsyncInferRequest>& request,
@@ -2021,12 +1992,9 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
         // FIXME: these tensors should be shared between the parent & child models
         // NB: input_ids can be either fp32(VLM) or i64(LLM)
         auto kv_input_ids = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(m_input_ids_name));
-        // Input tokens occupy the live prefix; unused rows remain at the end.
-        std::copy_n(reinterpret_cast<uint8_t*>(input_ids->data()),
-                    input_ids->get_byte_size(),
-                    reinterpret_cast<uint8_t*>(kv_input_ids->data()));
+        ov::npuw::util::pad_and_copy_to_right(input_ids, kv_input_ids);
 
-        // Attention mask is [history | current | padding].
+        // Attention mask is [history | padding | current].
         auto kv_attn_mask = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(layer_names::attention_mask));
         if (m_npuw_llm_compiled_model->m_attention_mask_is_4d_float) {
             stage_additive_attention_mask_for_generate(attention_mask,
@@ -2043,18 +2011,18 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
         }
         if (m_position_ids_present) {
             auto kv_pos_ids = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(layer_names::position_ids));
-            ov::npuw::util::pad_position_ids(kv_pos_ids, position_ids);
+            ov::npuw::util::pad_position_ids(kv_pos_ids, position_ids, true);
         }
 
         if (m_eagle3_ext.is_eagle3_model()) {
-            m_eagle3_ext.prepare_inputs(m_kvcache_request, m_kvcache_in_ports);
+            m_eagle3_ext.prepare_inputs(m_kvcache_request, m_kvcache_in_ports, true);
         }
 
         // Gemma4: pass per_layer_inputs from external inputs into the generate sub-request.
         // Shape is [1, 1, num_layers, proj_dim] during generate.
         if (per_layer_inputs) {
             auto dst = m_kvcache_request->get_tensor(m_kvcache_in_ports.at(layer_names::per_layer_inputs));
-            ov::npuw::util::copy_to_left(per_layer_inputs, dst);
+            ov::npuw::util::pad_and_copy_to_right(per_layer_inputs, dst);
         }
 
         set_logits_selection_indices(m_kvcache_request, m_kvcache_logits_selection_port, input_tokens_len);
@@ -2064,7 +2032,6 @@ void ov::npuw::LLMInferRequest::infer_generate(ov::SoPtr<ov::ITensor> input_ids,
                                           /*use_circular_layout=*/true);
     });
 
-    set_past_len(m_kvcache_request, m_kvcache_in_ports, kvcache_desc.num_stored_tokens);
     m_llm_profile["N/generate:2.infer"].record([&]() {
         m_kvcache_request->infer();
     });

@@ -139,6 +139,10 @@ struct LLMVariantSwitchTestAccess {
         return req.m_kvcache_request->get_tensor(req.m_kvcache_in_ports.at("attention_mask"));
     }
 
+    static ov::SoPtr<ov::ITensor> generate_input(const ov::npuw::LLMInferRequest& req, const std::string& name) {
+        return req.m_kvcache_request->get_tensor(req.m_kvcache_in_ports.at(name));
+    }
+
     static void set_kvcache_sizes(const std::shared_ptr<ov::npuw::LLMCompiledModel>& compiled,
                                   std::vector<uint32_t> sizes) {
         compiled->m_kvcache_sizes = std::move(sizes);
@@ -623,7 +627,7 @@ TEST_F(LLMInferRequestVariantSwitchTest, RejectsImportedKvcacheDimOutOfPrefillTe
     EXPECT_THROW(LLMVariantSwitchTestAccess::validate_imported_kvcache_dim(compiled), ov::Exception);
 }
 
-TEST_F(LLMInferRequestVariantSwitchTest, GenerateBuildsContiguousMaskFromStaticCallerMaskAndClearsTrimmedPast) {
+TEST_F(LLMInferRequestVariantSwitchTest, GenerateStagesCurrentMaskAtTailAndClearsTrimmedPast) {
     VariantSwitchFactory factory;
     auto compiled = create_compiled_model({}, factory);
     ASSERT_NE(compiled, nullptr);
@@ -652,10 +656,10 @@ TEST_F(LLMInferRequestVariantSwitchTest, GenerateBuildsContiguousMaskFromStaticC
     EXPECT_EQ(internal_mask->data<int64_t>()[0], 1);
     EXPECT_EQ(internal_mask->data<int64_t>()[1], 0);
     EXPECT_EQ(internal_mask->data<int64_t>()[2], 1);
-    EXPECT_EQ(internal_mask->data<int64_t>()[3], 1);
-    for (size_t i = 4u; i < internal_mask->get_size(); ++i) {
+    for (size_t i = 3u; i + 1u < internal_mask->get_size(); ++i) {
         EXPECT_EQ(internal_mask->data<int64_t>()[i], 0);
     }
+    EXPECT_EQ(internal_mask->data<int64_t>()[internal_mask->get_size() - 1u], 1);
 
     LLMVariantSwitchTestAccess::set_num_stored_tokens(req, 1u);
     LLMVariantSwitchTestAccess::set_total_size(req, 2u);
@@ -664,10 +668,44 @@ TEST_F(LLMInferRequestVariantSwitchTest, GenerateBuildsContiguousMaskFromStaticC
     LLMVariantSwitchTestAccess::generate(req, input_ids, static_attention_mask, position_ids);
 
     EXPECT_EQ(internal_mask->data<int64_t>()[0], 1);
-    EXPECT_EQ(internal_mask->data<int64_t>()[1], 1);
-    for (size_t i = 2u; i < internal_mask->get_size(); ++i) {
+    for (size_t i = 1u; i + 1u < internal_mask->get_size(); ++i) {
         EXPECT_EQ(internal_mask->data<int64_t>()[i], 0);
     }
+    EXPECT_EQ(internal_mask->data<int64_t>()[internal_mask->get_size() - 1u], 1);
+}
+
+TEST_F(LLMInferRequestVariantSwitchTest, ShortGenerateWindowRightAlignsInputsAndPositions) {
+    VariantSwitchFactory factory;
+    auto compiled = create_compiled_model({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "8"}}, factory);
+    ASSERT_NE(compiled, nullptr);
+    ov::npuw::LLMInferRequest req(compiled);
+    auto input_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, 2});
+    input_ids->data<int64_t>()[0] = 71;
+    input_ids->data<int64_t>()[1] = 72;
+    auto position_ids = ov::make_tensor(ov::element::i64, ov::Shape{1, 2});
+    position_ids->data<int64_t>()[0] = 3;
+    position_ids->data<int64_t>()[1] = 4;
+    auto mask = ov::make_tensor(ov::element::i64, ov::Shape{1, 5});
+    std::fill_n(mask->data<int64_t>(), mask->get_size(), 1);
+
+    auto staged_ids = LLMVariantSwitchTestAccess::generate_input(req, "input_ids");
+    auto staged_positions = LLMVariantSwitchTestAccess::generate_input(req, "position_ids");
+    ASSERT_EQ(staged_ids->get_size(), 8u);
+    ASSERT_EQ(staged_positions->get_size(), 8u);
+    std::fill_n(staged_ids->data<int64_t>(), staged_ids->get_size(), 99);
+    std::fill_n(staged_positions->data<int64_t>(), staged_positions->get_size(), 99);
+    LLMVariantSwitchTestAccess::set_num_stored_tokens(req, 3u);
+    LLMVariantSwitchTestAccess::set_total_size(req, 5u);
+    LLMVariantSwitchTestAccess::generate(req, input_ids, mask, position_ids);
+
+    for (size_t index = 0; index < 6u; ++index) {
+        EXPECT_EQ(staged_ids->data<int64_t>()[index], 0);
+        EXPECT_EQ(staged_positions->data<int64_t>()[index], 0);
+    }
+    EXPECT_EQ(staged_ids->data<int64_t>()[6], 71);
+    EXPECT_EQ(staged_ids->data<int64_t>()[7], 72);
+    EXPECT_EQ(staged_positions->data<int64_t>()[6], 3);
+    EXPECT_EQ(staged_positions->data<int64_t>()[7], 4);
 }
 
 // m_prefill_other_outs_seqdims is keyed by prefill output ports, which can't be serialized

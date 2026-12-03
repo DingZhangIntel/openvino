@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <map>
+#include <numeric>
 #include <vector>
 
 #include "common_test_utils/ov_test_utils.hpp"
@@ -15,6 +16,7 @@
 #include "openvino/op/bitwise_not.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
+#include "openvino/op/cum_sum.hpp"
 #include "openvino/op/gather.hpp"
 #include "openvino/op/greater_eq.hpp"
 #include "openvino/op/less.hpp"
@@ -30,6 +32,7 @@
 #include "openvino/op/select.hpp"
 #include "openvino/op/shape_of.hpp"
 #include "openvino/op/slice.hpp"
+#include "openvino/op/squeeze.hpp"
 #include "openvino/op/subtract.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "openvino/openvino.hpp"
@@ -151,9 +154,12 @@ std::shared_ptr<ov::Model> getModelRef() {
     auto past_len_1d = std::make_shared<ov::op::v1::Reshape>(parts.past_len, one_1d, false);
     auto mask_len_1d = std::make_shared<ov::op::v1::Reshape>(parts.mask_len, one_1d, false);
 
-    auto num_valid = std::make_shared<ov::op::v1::ReduceSum>(mask, one_1d, false);
-    auto num_invalid = std::make_shared<ov::op::v1::Subtract>(parts.mask_len, num_valid);
-    auto query_cache_col = std::make_shared<ov::op::v1::Subtract>(parts.q_col, num_invalid);
+    auto zero = i64_scalar(0);
+    auto one = i64_scalar(1);
+    auto mask_1d = std::make_shared<ov::op::v0::Squeeze>(mask, zero);
+    auto valid_prefix = std::make_shared<ov::op::v0::CumSum>(mask_1d, zero);
+    auto query_rank = std::make_shared<ov::op::v8::Gather>(valid_prefix, parts.q_col, zero);
+    auto query_cache_col = std::make_shared<ov::op::v1::Subtract>(query_rank, one);
     auto history_distance = std::make_shared<ov::op::v1::Subtract>(query_cache_col, parts.k_row);
     auto forget_history = std::make_shared<ov::op::v1::GreaterEqual>(history_distance, parts.window);
     auto is_history = std::make_shared<ov::op::v1::Less>(parts.k_row, parts.past_len);
@@ -201,6 +207,14 @@ std::vector<std::vector<float>> evaluate(const std::shared_ptr<ov::Model>& origi
             logical = std::make_shared<ov::op::v1::LogicalAnd>(op->input_value(0), op->input_value(1));
         } else if (ov::is_type<ov::op::v13::BitwiseNot>(op)) {
             logical = std::make_shared<ov::op::v1::LogicalNot>(op->input_value(0));
+        } else if (const auto cumsum = ov::as_type_ptr<ov::op::v0::CumSum>(op)) {
+            const auto input = std::make_shared<ov::op::v0::Convert>(cumsum->input_value(0), ov::element::f32);
+            const auto sum = std::make_shared<ov::op::v0::CumSum>(input,
+                                                                  cumsum->input_value(1),
+                                                                  cumsum->is_exclusive(),
+                                                                  cumsum->is_reverse());
+            ov::replace_node(op, std::make_shared<ov::op::v0::Convert>(sum, ov::element::i64));
+            continue;
         }
         if (logical) {
             OPENVINO_ASSERT(op->get_output_element_type(0) == ov::element::boolean);
@@ -229,17 +243,14 @@ std::vector<std::vector<float>> evaluate(const std::shared_ptr<ov::Model>& origi
 std::vector<float> reference_sliding_mask(const StaticInputs& in) {
     const size_t seq_len = in.position_ids.size();
     const size_t total = in.attention_mask.size();
-    int64_t num_invalid = 0;
-    for (const auto valid : in.attention_mask) {
-        num_invalid += valid == 0 ? 1 : 0;
-    }
     std::vector<float> mask(seq_len * total, kFill);
     for (size_t q = 0; q < seq_len; ++q) {
         const size_t q_slot = in.past_capacity + q;
         if (in.attention_mask[q_slot] == 0) {
             continue;
         }
-        const int64_t q_pos = static_cast<int64_t>(q_slot) - num_invalid;
+        const int64_t q_pos =
+            std::accumulate(in.attention_mask.begin(), in.attention_mask.begin() + q_slot + 1u, int64_t{0}) - 1;
         for (size_t k = 0; k < total; ++k) {
             const bool is_past = k < in.past_capacity;
             const int64_t distance = is_past ? q_pos - static_cast<int64_t>(k) : static_cast<int64_t>(q_slot - k);
@@ -336,6 +347,11 @@ TEST(DistanceSlidingMaskTest, GenerateStepKeepsHistoryWithinWindow) {
 TEST(DistanceSlidingMaskTest, PrefillChunkKeepsHistoryWithinWindow) {
     const auto in = prefill_chunk();
     expect_rows_eq(evaluate(patched(getModel()), in)[0], reference_sliding_mask(in), in, /*only_valid_rows=*/false);
+}
+
+TEST(DistanceSlidingMaskTest, LeftAlignedPartialPrefillUsesTheQueryRank) {
+    const StaticInputs in{12, {1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0}, {4, 5, 0, 0}};
+    expect_rows_eq(evaluate(patched(getModel()), in)[0], reference_sliding_mask(in), in, false);
 }
 
 // The window is measured between cache slots, so a nonzero baseline of the positions changes nothing.
