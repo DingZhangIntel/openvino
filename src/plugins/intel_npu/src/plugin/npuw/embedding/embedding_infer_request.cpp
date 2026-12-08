@@ -76,25 +76,22 @@ void ov::npuw::EmbeddingInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITenso
 
     auto& kvcache_desc = m_npuw_llm_compiled_model->m_kvcache_desc;
     auto output_tensor = m_prefill_request->get_tensor(m_prefill_request->get_outputs()[0]);
+    OPENVINO_ASSERT(m_attn_mask_in_tensor->get_size() >= chunk_prompt_len,
+                    "Prefill attention mask is shorter than the compiled chunk size.");
+    const auto chunk_mask_offset = m_attn_mask_in_tensor->get_size() - chunk_prompt_len;
 
     uint64_t remaining_prompts = input_prompt_len;
     while (remaining_prompts > 0) {
         auto current_prompts_len = std::min(remaining_prompts, chunk_prompt_len);
 
-        // Populate the attention mask for the present chunk
-        // For the already processed tokens, they will be added into the attention mask after inference call
-        if (current_prompts_len < chunk_prompt_len) {
-            size_t last_chunk_offset = m_attn_mask_in_tensor->get_size() - chunk_prompt_len;
-
-            // We will populate current_prompts_len on the right side of attention mask for the processing tokens
-            // If the current prompt length is smaller than the chunk prompt length,
-            // clear the last chunk of the attention mask to ensure non-relevant tokens are masked
-            ov::npuw::util::fill_tensor<int64_t>(m_attn_mask_in_tensor, 0, last_chunk_offset);
-        }
-
         std::copy_n(attention_mask->data<int64_t>() + kvcache_desc.num_stored_tokens,
                     current_prompts_len,
-                    m_attn_mask_in_tensor->data<int64_t>() + m_attn_mask_in_tensor->get_size() - current_prompts_len);
+                    m_attn_mask_in_tensor->data<int64_t>() + chunk_mask_offset);
+        if (current_prompts_len < chunk_prompt_len) {
+            std::fill_n(m_attn_mask_in_tensor->data<int64_t>() + chunk_mask_offset + current_prompts_len,
+                        chunk_prompt_len - current_prompts_len,
+                        int64_t{0});
+        }
 
         const auto current_prefill_bytes = current_prompts_len * input_ids_elem_size;
         const auto prefilled_bytes = kvcache_desc.num_stored_tokens * input_ids_elem_size;
@@ -102,8 +99,7 @@ void ov::npuw::EmbeddingInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITenso
         ov::npuw::util::fill_tensor_bytes(m_input_ids_in_tensor, 0u);
         std::copy_n(reinterpret_cast<uint8_t*>(input_ids->data()) + prefilled_bytes,
                     current_prefill_bytes,
-                    reinterpret_cast<uint8_t*>(m_input_ids_in_tensor->data()) + m_input_ids_in_tensor->get_byte_size() -
-                        current_prefill_bytes);
+                    reinterpret_cast<uint8_t*>(m_input_ids_in_tensor->data()));
 
         auto last_dim = position_ids->get_shape().size() - 1;
         auto actual_position_ids_slice = ov::npuw::util::make_tensor_slice(
@@ -112,25 +108,30 @@ void ov::npuw::EmbeddingInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITenso
             kvcache_desc.num_stored_tokens,
             kvcache_desc.num_stored_tokens + static_cast<uint32_t>(current_prompts_len));
 
-        auto pos_ids_slice =
-            ov::npuw::util::make_tensor_slice(m_pos_ids_in_tensor,
-                                              static_cast<uint32_t>(last_dim),
-                                              static_cast<uint32_t>(chunk_prompt_len - current_prompts_len),
-                                              static_cast<uint32_t>(chunk_prompt_len));
+        ov::npuw::util::fill_tensor<int64_t>(m_pos_ids_in_tensor, 0);
+        auto pos_ids_slice = ov::npuw::util::make_tensor_slice(m_pos_ids_in_tensor,
+                                                               static_cast<uint32_t>(last_dim),
+                                                               0u,
+                                                               static_cast<uint32_t>(current_prompts_len));
 
         // Copy with proper stride handling
         NPUW_ASSERT(pos_ids_slice._ptr &&
                     "null slice of position IDs tensor — source tensor may be uninitialized or have wrong shape");
         actual_position_ids_slice->copy_to(pos_ids_slice._ptr);
 
-        m_prefill_base_request->update_history_size(kvcache_desc.num_stored_tokens);
+        if (m_prefill_base_request) {
+            m_prefill_base_request->update_history_size(kvcache_desc.num_stored_tokens);
+        }
 
         m_prefill_request->infer();
+        std::copy_n(m_attn_mask_in_tensor->data<int64_t>() + chunk_mask_offset,
+                    current_prompts_len,
+                    m_attn_mask_in_tensor->data<int64_t>() + kvcache_desc.num_stored_tokens);
 
         auto src = ov::npuw::util::make_tensor_slice(output_tensor,
                                                      layer_ids::INPUT_IDS_SEQ_LEN_DIM,
-                                                     static_cast<uint32_t>(chunk_prompt_len - current_prompts_len),
-                                                     static_cast<uint32_t>(chunk_prompt_len));
+                                                     0u,
+                                                     static_cast<uint32_t>(current_prompts_len));
 
         auto dst = ov::npuw::util::make_tensor_slice(
             m_prefill_output,
@@ -157,11 +158,6 @@ void ov::npuw::EmbeddingInferRequest::infer_chunked_prefill(ov::SoPtr<ov::ITenso
                            m_prefill_out_ports,
                            static_cast<uint32_t>(current_prompts_len),
                            kvcache_desc.v_tensors_transposed_pre);
-
-        // Update attention mask for the next iteration
-        std::copy_n(m_attn_mask_in_tensor->data<int64_t>() + m_attn_mask_in_tensor->get_size() - current_prompts_len,
-                    current_prompts_len,
-                    m_attn_mask_in_tensor->data<int64_t>() + kvcache_desc.num_stored_tokens - current_prompts_len);
     }
 
     LOG_DEBUG("Done.");
@@ -177,15 +173,9 @@ void ov::npuw::EmbeddingInferRequest::infer_whole_prefill(ov::SoPtr<ov::ITensor>
     std::iota(ids_data, ids_data + position_ids->get_size(), 0);
     ov::npuw::util::pad_position_ids(m_pos_ids_in_tensor, position_ids);
 
-    std::copy_n(reinterpret_cast<uint8_t*>(input_ids->data()),
-                input_ids->get_byte_size(),
-                reinterpret_cast<uint8_t*>(m_input_ids_in_tensor->data()) + m_input_ids_in_tensor->get_byte_size() -
-                    input_ids->get_byte_size());
+    ov::npuw::util::copy_to_left(input_ids, m_input_ids_in_tensor);
 
-    std::copy_n(
-        attention_mask->data<int64_t>(),
-        attention_mask->get_size(),
-        m_attn_mask_in_tensor->data<int64_t>() + m_attn_mask_in_tensor->get_size() - attention_mask->get_size());
+    ov::npuw::util::copy_to_left(attention_mask, m_attn_mask_in_tensor);
 
     m_prefill_request->infer();
 
@@ -193,11 +183,10 @@ void ov::npuw::EmbeddingInferRequest::infer_whole_prefill(ov::SoPtr<ov::ITensor>
     kvcache_desc.num_stored_tokens += static_cast<uint32_t>(input_ids->get_shape()[layer_ids::INPUT_IDS_SEQ_LEN_DIM]);
 
     auto output_tensor = m_prefill_request->get_tensor(m_prefill_request->get_outputs()[0]);
-    auto src = ov::npuw::util::make_tensor_slice(
-        output_tensor,
-        layer_ids::INPUT_IDS_SEQ_LEN_DIM,
-        static_cast<uint32_t>(m_attn_mask_in_tensor->get_size() - attention_mask->get_size()),
-        static_cast<uint32_t>(m_attn_mask_in_tensor->get_size()));
+    auto src = ov::npuw::util::make_tensor_slice(output_tensor,
+                                                 layer_ids::INPUT_IDS_SEQ_LEN_DIM,
+                                                 0u,
+                                                 static_cast<uint32_t>(attention_mask->get_size()));
 
     auto dst = ov::npuw::util::make_tensor_slice(m_prefill_output,
                                                  layer_ids::INPUT_IDS_SEQ_LEN_DIM,
