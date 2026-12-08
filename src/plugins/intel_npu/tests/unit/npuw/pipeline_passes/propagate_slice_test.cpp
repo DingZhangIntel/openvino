@@ -1234,16 +1234,15 @@ TEST(PropagateLogitsGatherTest, PreservesNumericsThroughGemmaSequenceReshape) {
     for (const auto& values : selector_values) {
         auto indices_tensor = ov::Tensor(element::i64, Shape{2});
         std::copy(values.begin(), values.end(), indices_tensor.data<int64_t>());
-        auto reference = ov::Tensor(element::f32, model->output().get_shape());
-        auto actual = ov::Tensor(element::f32, propagated_model->output().get_shape());
+        ov::TensorVector reference{ov::Tensor(element::f32, model->output().get_shape())};
+        ov::TensorVector actual{ov::Tensor(element::f32, propagated_model->output().get_shape())};
+        const ov::TensorVector inputs{input_tensor, weights_tensor, indices_tensor};
 
-        ASSERT_TRUE(model->evaluate(ov::TensorVector{reference},
-                                    ov::TensorVector{input_tensor, weights_tensor, indices_tensor}));
-        ASSERT_TRUE(propagated_model->evaluate(ov::TensorVector{actual},
-                                               ov::TensorVector{input_tensor, weights_tensor, indices_tensor}));
-        ASSERT_EQ(reference.get_shape(), actual.get_shape());
-        for (size_t index = 0; index < reference.get_size(); ++index) {
-            EXPECT_FLOAT_EQ(reference.data<float>()[index], actual.data<float>()[index]);
+        ASSERT_TRUE(model->evaluate(reference, inputs));
+        ASSERT_TRUE(propagated_model->evaluate(actual, inputs));
+        ASSERT_EQ(reference[0].get_shape(), actual[0].get_shape());
+        for (size_t index = 0; index < reference[0].get_size(); ++index) {
+            EXPECT_FLOAT_EQ(reference[0].data<float>()[index], actual[0].data<float>()[index]);
         }
     }
 }
