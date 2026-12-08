@@ -110,8 +110,9 @@ void ov::npuw::SwaKVCacheHelper::copy_prefill_to_generate() {
         };
 
         if (!use_chunk_prefill) {
-            // Non-chunk prefill has a single present source; keep the newest num_stored tokens.
-            append_to_generate_swa(prefill_out_tensor, pre_kv_dim, 0u, kvcache_desc.num_stored_tokens);
+            const auto present =
+                uu::make_tensor_slice(prefill_out_tensor, pre_kv_dim, 0u, kvcache_desc.num_stored_tokens);
+            append_to_generate_swa(present, pre_kv_dim, 0u, kvcache_desc.num_stored_tokens);
             return;
         }
 
@@ -126,7 +127,7 @@ void ov::npuw::SwaKVCacheHelper::copy_prefill_to_generate() {
 
         // Chunk prefill has two logical source segments:
         // 1) persisted past prefix from previous chunks (left-aligned),
-        // 2) tail of this loop's present output from the final chunk.
+        // 2) valid prefix of this loop's present output from the final chunk.
 
         if (tokens_in_past_chunks > 0u) {
             auto prefill_past_kv = m_request.m_prefill_request->get_tensor(m_request.m_prefill_in_ports.at(input_name));
@@ -160,10 +161,7 @@ void ov::npuw::SwaKVCacheHelper::copy_prefill_to_generate() {
 
         if (last_chunk_tokens > 0u) {
             auto prefill_present_kv_chunk =
-                uu::make_tensor_slice(prefill_out_tensor,
-                                      pre_kv_dim,
-                                      static_cast<uint32_t>(prefill_chunk_size - last_chunk_tokens),
-                                      static_cast<uint32_t>(prefill_chunk_size));
+                uu::make_tensor_slice(prefill_out_tensor, pre_kv_dim, 0u, last_chunk_tokens);
             append_to_generate_swa(prefill_present_kv_chunk, pre_kv_dim, tokens_in_past_chunks, last_chunk_tokens);
         }
     });
@@ -198,6 +196,10 @@ void ov::npuw::SwaKVCacheHelper::update_cache(const std::shared_ptr<ov::IAsyncIn
         auto dst_tensor = request->get_tensor(in_ports.at(input_name));
         const auto& kv_dim = (output_name.find("value") != std::string::npos && v_transposed) ? 3u : kvcache_desc.dim;
         auto src_tensor = request->get_tensor(out_ports.at(output_name));
+        if (!use_circular_layout) {
+            const auto src_len = static_cast<uint32_t>(src_tensor->get_shape()[kv_dim]);
+            src_tensor = uu::make_tensor_slice(src_tensor, kv_dim, 0u, std::min(src_len, num_tokens));
+        }
 
         // num_stored_tokens was already advanced by the caller past the tokens written here.
         const uint32_t num_stored_before = kvcache_desc.num_stored_tokens - num_tokens;
@@ -240,5 +242,6 @@ void ov::npuw::SwaKVCacheHelper::fill_attention_masks(const std::shared_ptr<ov::
                                                        num_stored_before,
                                                        num_new_tokens,
                                                        m_window_size,
-                                                       use_circular_layout);
+                                                       use_circular_layout,
+                                                       request == m_request.m_prefill_request);
 }

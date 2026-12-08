@@ -27,7 +27,10 @@ struct MaskView {
     void* data = nullptr;            // Base pointer to the mask tensor's data
 };
 
-MaskView get_mask_view(const ov::SoPtr<ov::ITensor>& mask_tensor, uint32_t num_new_tokens, const char* caller_name) {
+MaskView get_mask_view(const ov::SoPtr<ov::ITensor>& mask_tensor,
+                       uint32_t num_new_tokens,
+                       const char* caller_name,
+                       bool present_is_left_aligned) {
     const auto element_type = mask_tensor->get_element_type();
     OPENVINO_ASSERT(element_type == ov::element::f32 || element_type == ov::element::f16,
                     caller_name,
@@ -65,7 +68,7 @@ MaskView get_mask_view(const ov::SoPtr<ov::ITensor>& mask_tensor, uint32_t num_n
     mv.row_dim = row_dim;
     mv.col_dim = col_dim;
     mv.past_width = col_dim - row_dim;
-    mv.row_pad = row_dim - num_new_tokens;
+    mv.row_pad = present_is_left_aligned ? 0u : row_dim - num_new_tokens;
     mv.element_type = element_type;
     mv.data = mask_tensor->data();
     return mv;
@@ -78,6 +81,7 @@ namespace {
 template <typename T>
 void fill_causal_sliding_window_mask_typed(const MaskView& mask_view,
                                            uint32_t num_stored_tokens,
+                                           uint32_t num_new_tokens,
                                            uint32_t window_size,
                                            bool past_is_circular) {
     const uint32_t stored_tokens = num_stored_tokens;
@@ -195,6 +199,11 @@ void fill_causal_sliding_window_mask_typed(const MaskView& mask_view,
     T* base = static_cast<T*>(mask_view.data);
     for (uint32_t row = 0; row < row_dim; ++row) {
         T* row_ptr = base + static_cast<size_t>(row) * mask_view.col_dim;
+        std::fill_n(row_ptr, mask_view.col_dim, kMasked);
+        if (row < row_pad || row >= row_pad + num_new_tokens) {
+            row_ptr[past_width + row] = kAttend;
+            continue;
+        }
 
         const int64_t row_i64 = static_cast<int64_t>(row);
         const int64_t row_abs_pos = stored_tokens_i64 + (row_i64 - row_pad_i64);
@@ -208,7 +217,7 @@ void fill_causal_sliding_window_mask_typed(const MaskView& mask_view,
 
         // Current chunk ("present") diagonal region [past_width, past_width + row_dim).
         // local_c must satisfy all constraints below:
-        //   1) valid key in right-aligned chunk: local_c >= row_pad
+        //   1) valid key in the chunk: local_c >= row_pad
         //   2) causal:                         local_c <= row
         //   3) window:                         row - local_c < window_size
         // => local_c in [max(row_pad, row-window+1), row].
@@ -219,7 +228,6 @@ void fill_causal_sliding_window_mask_typed(const MaskView& mask_view,
 
         // Step 2: populate masked and attended values.
         // 2.1 init row: all masked.
-        std::fill_n(row_ptr, mask_view.col_dim, kMasked);
         // 2.2 attend past in ranges (from step 1).
         fill_visible_range(row_ptr, past_slots[0], kAttend);
         fill_visible_range(row_ptr, past_slots[1], kAttend);
@@ -234,16 +242,26 @@ void ov::npuw::util::fill_causal_sliding_window_mask(ov::SoPtr<ov::ITensor> mask
                                                      uint32_t num_stored_tokens,
                                                      uint32_t num_new_tokens,
                                                      uint32_t window_size,
-                                                     bool past_is_circular) {
-    const auto mask_view = get_mask_view(mask_tensor, num_new_tokens, "fill_causal_sliding_window_mask");
+                                                     bool past_is_circular,
+                                                     bool present_is_left_aligned) {
+    const auto mask_view =
+        get_mask_view(mask_tensor, num_new_tokens, "fill_causal_sliding_window_mask", present_is_left_aligned);
     OPENVINO_ASSERT(window_size > 0, "fill_causal_sliding_window_mask: window_size must be > 0");
 
     switch (mask_view.element_type) {
     case ov::element::f32:
-        fill_causal_sliding_window_mask_typed<float>(mask_view, num_stored_tokens, window_size, past_is_circular);
+        fill_causal_sliding_window_mask_typed<float>(mask_view,
+                                                     num_stored_tokens,
+                                                     num_new_tokens,
+                                                     window_size,
+                                                     past_is_circular);
         break;
     case ov::element::f16:
-        fill_causal_sliding_window_mask_typed<ov::float16>(mask_view, num_stored_tokens, window_size, past_is_circular);
+        fill_causal_sliding_window_mask_typed<ov::float16>(mask_view,
+                                                           num_stored_tokens,
+                                                           num_new_tokens,
+                                                           window_size,
+                                                           past_is_circular);
         break;
     default:
         OPENVINO_THROW("fill_causal_sliding_window_mask: unsupported mask element type ", mask_view.element_type);
@@ -306,13 +324,15 @@ void overlay_vision_bidirectional_mask_typed(const MaskView& mask_view,
 
 void ov::npuw::util::overlay_vision_bidirectional_mask(ov::SoPtr<ov::ITensor> mask_tensor,
                                                        const int64_t* token_type_ids,
-                                                       uint32_t num_new_tokens) {
+                                                       uint32_t num_new_tokens,
+                                                       bool present_is_left_aligned) {
     if (num_new_tokens == 0) {
         return;
     }
     OPENVINO_ASSERT(token_type_ids != nullptr, "overlay_vision_bidirectional_mask: token_type_ids must not be null");
 
-    const auto mask_view = get_mask_view(mask_tensor, num_new_tokens, "overlay_vision_bidirectional_mask");
+    const auto mask_view =
+        get_mask_view(mask_tensor, num_new_tokens, "overlay_vision_bidirectional_mask", present_is_left_aligned);
 
     switch (mask_view.element_type) {
     case ov::element::f32:
@@ -344,13 +364,19 @@ void ov::npuw::util::fill_sliding_window_attention_mask(
     uint32_t num_stored_tokens,
     uint32_t num_new_tokens,
     uint32_t window_size,
-    bool past_is_circular) {
+    bool past_is_circular,
+    bool present_is_left_aligned) {
     const auto mask_it = in_ports.find(ov::npuw::util::kSlidingWindowAttentionMaskParamName);
     if (mask_it == in_ports.end()) {
         return;
     }
     auto mask_tensor = request->get_tensor(mask_it->second);
-    fill_causal_sliding_window_mask(mask_tensor, num_stored_tokens, num_new_tokens, window_size, past_is_circular);
+    fill_causal_sliding_window_mask(mask_tensor,
+                                    num_stored_tokens,
+                                    num_new_tokens,
+                                    window_size,
+                                    past_is_circular,
+                                    present_is_left_aligned);
 
     const auto token_type_ids_it = in_ports.find(ov::npuw::util::kTokenTypeIdsParamName);
     if (token_type_ids_it != in_ports.end()) {
@@ -362,8 +388,9 @@ void ov::npuw::util::fill_sliding_window_attention_mask(
                         ") exceeds token_type_ids size (",
                         total_len,
                         ")");
-        const int64_t* token_type_ids = token_type_ids_tensor->data<int64_t>() + total_len - num_new_tokens;
-        overlay_vision_bidirectional_mask(mask_tensor, token_type_ids, num_new_tokens);
+        const int64_t* token_type_ids =
+            token_type_ids_tensor->data<int64_t>() + (present_is_left_aligned ? 0u : total_len - num_new_tokens);
+        overlay_vision_bidirectional_mask(mask_tensor, token_type_ids, num_new_tokens, present_is_left_aligned);
     }
 }
 

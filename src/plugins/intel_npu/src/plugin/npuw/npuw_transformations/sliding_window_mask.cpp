@@ -217,14 +217,10 @@ public:
             auto past_len_1d = std::make_shared<ov::op::v1::Reshape>(values.at(past_len), one_1d, false);
             auto mask_len_1d = std::make_shared<ov::op::v1::Reshape>(values.at(mask_len), one_1d, false);
 
-            // Query positions in the cache coordinates of the left-aligned history, where slot k holds the k-th
-            // valid token. The invalid slots are the tail of the history buffer and the left padding of the
-            // current chunk, all of them before the valid tokens of the chunk, so:
-            //   q_cache = Q - (total_seq - ReduceSum(attention_mask))
-            // Derived from the attention mask only, it does not depend on the baseline of the RoPE positions.
-            auto num_valid = std::make_shared<ov::op::v1::ReduceSum>(mask, one_1d, false);
-            auto num_invalid = std::make_shared<ov::op::v1::Subtract>(values.at(mask_len), num_valid);
-            auto query_cache_col = std::make_shared<ov::op::v1::Subtract>(values.at(query_col), num_invalid);
+            auto mask_1d = std::make_shared<ov::op::v0::Squeeze>(mask, zero);
+            auto valid_prefix = std::make_shared<ov::op::v0::CumSum>(mask_1d, zero);
+            auto query_rank = std::make_shared<ov::op::v8::Gather>(valid_prefix, values.at(query_col), zero);
+            auto query_cache_col = std::make_shared<ov::op::v1::Subtract>(query_rank, one);
 
             // History keys: distance in the cache coordinates. Keys of the current chunk are contiguous at the
             // right end of the buffer: keep Q - K there, including for chunks longer than a window. The shared
@@ -250,10 +246,10 @@ public:
             const auto old_condition = sliding_select_node->get_input_node_shared_ptr(0);
             ov::copy_runtime_info(
                 old_condition,
-                {zero,       one,           one_1d,           column,          past_len_1d,      mask_len_1d,
-                 num_valid,  num_invalid,   query_cache_col,  query_valid,     history_distance, forget_history,
-                 is_history, mapped_forget, query_valid_bool, query_valid_col, query_invalid,    clean_forget,
-                 batch,      heads});
+                {zero,           one,          one_1d,        column,           past_len_1d,     mask_len_1d,
+                 mask_1d,        valid_prefix, query_rank,    query_cache_col,  query_valid,     history_distance,
+                 forget_history, is_history,   mapped_forget, query_valid_bool, query_valid_col, query_invalid,
+                 clean_forget,   batch,        heads});
             heads->set_friendly_name(old_condition->get_friendly_name());
             sliding_select_node->input(0).replace_source_output(heads);
             LOG_INFO("Distance-based sliding window attention mask pattern found and patched.");

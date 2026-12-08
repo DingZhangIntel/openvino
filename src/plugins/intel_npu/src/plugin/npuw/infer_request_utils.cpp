@@ -42,6 +42,14 @@ void ov::npuw::util::copy_to_left(const ov::SoPtr<ov::ITensor>& src, const ov::S
     std::copy_n(reinterpret_cast<uint8_t*>(src->data()), src->get_byte_size(), reinterpret_cast<uint8_t*>(dst->data()));
 }
 
+void ov::npuw::util::pad_and_copy_to_right(const ov::SoPtr<ov::ITensor>& src, const ov::SoPtr<ov::ITensor>& dst) {
+    OPENVINO_ASSERT(src->get_byte_size() <= dst->get_byte_size());
+    const size_t padding = dst->get_byte_size() - src->get_byte_size();
+    auto* dst_data = reinterpret_cast<uint8_t*>(dst->data());
+    std::fill_n(dst_data, padding, uint8_t{0});
+    std::copy_n(reinterpret_cast<const uint8_t*>(src->data()), src->get_byte_size(), dst_data + padding);
+}
+
 namespace {
 void copy_strided_elements(const uint8_t* src,
                            size_t src_stride,
@@ -240,7 +248,8 @@ std::optional<ov::Output<const ov::Node>> ov::npuw::util::find_port_by_names(
 }
 
 void ov::npuw::util::pad_position_ids(const ov::SoPtr<ov::ITensor>& padded_position_ids,
-                                      const ov::SoPtr<ov::ITensor>& position_ids) {
+                                      const ov::SoPtr<ov::ITensor>& position_ids,
+                                      bool right_align) {
     // NB: Regular LLM uses 2D position_ids [BATCH, SEQ_LEN], Qwen2.5 VL/Omni uses 3D position_ids [3, BATCH, SEQ_LEN]
     // The first dimension (3) represents the three components of position encoding: time, height, and width
     // enabling alignment across multimodal inputs like text, audio, and video
@@ -268,7 +277,26 @@ void ov::npuw::util::pad_position_ids(const ov::SoPtr<ov::ITensor>& padded_posit
     for (size_t batch = 0; batch < batch_size; ++batch) {
         size_t padded_offset = batch * padded_shape[diff_dim];
         size_t position_offset = batch * position_shape[diff_dim];
+        if (right_align) {
+            const size_t padding = padded_shape[diff_dim] - position_shape[diff_dim];
+            std::fill_n(padded_data + padded_offset, padding, int64_t{0});
+            padded_offset += padding;
+        }
         std::copy_n(position_data + position_offset, position_shape[diff_dim], padded_data + padded_offset);
+    }
+}
+
+void ov::npuw::util::clear_position_ids_tail(const ov::SoPtr<ov::ITensor>& position_ids, size_t valid_tokens) {
+    const auto& shape = position_ids->get_shape();
+    OPENVINO_ASSERT(!shape.empty() && position_ids->is_continuous(), "Position IDs must be a contiguous tensor.");
+    const size_t sequence_length = shape.back();
+    OPENVINO_ASSERT(valid_tokens <= sequence_length, "Position IDs valid length exceeds the sequence length.");
+    if (valid_tokens == sequence_length || sequence_length == 0u) {
+        return;
+    }
+    auto* data = position_ids->data<int64_t>();
+    for (size_t offset = 0u; offset < position_ids->get_size(); offset += sequence_length) {
+        std::fill_n(data + offset + valid_tokens, sequence_length - valid_tokens, int64_t{0});
     }
 }
 
