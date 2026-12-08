@@ -266,10 +266,10 @@ TEST(RightAlignMaskSliceForConvTest, CurrentChunkStartsAtFirstPositionId) {
     ov::Tensor position_tensor(ov::element::i64, ov::Shape{1, seq_len});
     std::fill_n(position_tensor.data<int64_t>(), position_tensor.get_size(), int64_t{0});
     position_tensor.data<int64_t>()[0] = past_len;
-    ov::Tensor output_tensor(ov::element::i64, ov::Shape{1, seq_len});
+    ov::TensorVector outputs{ov::Tensor(ov::element::i64, ov::Shape{1, seq_len})};
 
-    ASSERT_TRUE(slice_model->evaluate(ov::TensorVector{output_tensor},
-                                      ov::TensorVector{mask_tensor, position_tensor}));
+    ASSERT_TRUE(slice_model->evaluate(outputs, ov::TensorVector{mask_tensor, position_tensor}));
+    const auto& output_tensor = outputs[0];
     EXPECT_EQ(output_tensor.data<int64_t>()[0], 1);
     EXPECT_TRUE(std::all_of(output_tensor.data<int64_t>() + 1,
                             output_tensor.data<int64_t>() + output_tensor.get_size(),
