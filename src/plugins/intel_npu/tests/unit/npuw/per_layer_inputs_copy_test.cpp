@@ -198,6 +198,15 @@ TEST(InferRequestUtilsTest, PositionIdsAreLeftAlignedForEveryPlane) {
               expected);
 }
 
+TEST(InferRequestUtilsTest, ClearsOnlyPositionPaddingInEveryPlane) {
+    ov::Tensor destination(ov::element::i64, ov::Shape{3, 1, 4});
+    std::iota(destination.data<int64_t>(), destination.data<int64_t>() + destination.get_size(), 1);
+    ov::npuw::util::clear_position_ids_tail(ov::get_tensor_impl(destination), 2u);
+    const std::vector<int64_t> expected{1, 2, 0, 0, 5, 6, 0, 0, 9, 10, 0, 0};
+    EXPECT_EQ(std::vector<int64_t>(destination.data<int64_t>(), destination.data<int64_t>() + destination.get_size()),
+              expected);
+}
+
 TEST(PerLayerInputsCopyTest, CopyToRightConvertsF32ToF16) {
     auto src = make_per_layer_tensor(3, 2, 4, 0.1234f);
     auto dst = ov::get_tensor_impl(ov::Tensor(ov::element::f16, ov::Shape{1, 5, 2, 4}));

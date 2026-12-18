@@ -116,7 +116,8 @@ struct KVCacheSegment {
 }  // namespace
 
 void ov::npuw::util::pad_eagle3_hidden_state(const ov::SoPtr<ov::ITensor>& hidden_state,
-                                             const ov::SoPtr<ov::ITensor>& padded_hidden_state) {
+                                             const ov::SoPtr<ov::ITensor>& padded_hidden_state,
+                                             bool right_align) {
     // Pad the token_length dimension of hidden state input [batch, token_length, embedding_size].
     // Caller guarantees both tensors are rank-3 with batch=1 (validated in store_user_inputs).
     constexpr size_t kTokenDim = 1;
@@ -128,9 +129,12 @@ void ov::npuw::util::pad_eagle3_hidden_state(const ov::SoPtr<ov::ITensor>& hidde
     OPENVINO_ASSERT(dst_shape[kEmbedDim] == src_shape[kEmbedDim], "Embedding size must match");
     OPENVINO_ASSERT(dst_shape[kTokenDim] >= src_shape[kTokenDim], "Padded token length must be >= input token length");
 
-    // Tokens are left-aligned; unused trailing rows remain zero.
-    fill_tensor_bytes(padded_hidden_state, 0u);
-    copy_to_left(hidden_state, padded_hidden_state);
+    if (right_align) {
+        pad_and_copy_to_right(hidden_state, padded_hidden_state);
+    } else {
+        fill_tensor_bytes(padded_hidden_state, 0u);
+        copy_to_left(hidden_state, padded_hidden_state);
+    }
 }
 
 void ov::npuw::util::copy_eagle3_chunk_output(const ov::SoPtr<ov::ITensor>& chunk_output,
@@ -225,7 +229,8 @@ void Eagle3Extension::initialize(bool is_eagle_model,
 }
 
 void Eagle3Extension::prepare_inputs(const std::shared_ptr<ov::IAsyncInferRequest>& request,
-                                     const std::unordered_map<std::string, ov::Output<const ov::Node>>& in_ports) {
+                                     const std::unordered_map<std::string, ov::Output<const ov::Node>>& in_ports,
+                                     bool right_align) {
     // eagle_tree_mask is optional: present in topk pipeline, absent in top1 pipeline
     auto tree_mask_it = in_ports.find(Eagle3LayerNames::eagle_tree_mask);
     if (tree_mask_it != in_ports.end()) {
@@ -242,7 +247,7 @@ void Eagle3Extension::prepare_inputs(const std::shared_ptr<ov::IAsyncInferReques
         OPENVINO_ASSERT(m_hidden_states, "Eagle3 Draft model requires hidden_states tensor to be provided by user");
 
         auto padded_hidden_states = request->get_tensor(hidden_states_it->second);
-        util::pad_eagle3_hidden_state(m_hidden_states, padded_hidden_states);
+        util::pad_eagle3_hidden_state(m_hidden_states, padded_hidden_states, right_align);
         LOG_VERB("Eagle3: Set hidden_states input tensor");
     }
 }

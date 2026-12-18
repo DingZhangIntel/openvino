@@ -416,6 +416,41 @@ TEST_F(FillSlidingWindowAttentionMaskTest, CombinesCausalMaskAndVisionOverlay) {
     EXPECT_FLOAT_EQ(mask_at(mask, 2u, 6u), 0.f);
 }
 
+TEST_F(FillSlidingWindowAttentionMaskTest, PartialPrefillUsesLeftRowsAndTokenTypes) {
+    for (const bool with_token_types : {false, true}) {
+        SCOPED_TRACE(with_token_types);
+        auto mask = make_mask_tensor(4u, 8u, 777.f);
+        const float masked = static_cast<float>(std::numeric_limits<ov::float16>::lowest());
+        auto fake_request = std::make_shared<FakeAsyncInferRequest>();
+        auto mask_port = make_param_port(ov::element::f32, ov::Shape{1u, 4u, 8u});
+        fake_request->bind(mask_port, mask);
+        std::unordered_map<std::string, ov::Output<const ov::Node>> in_ports;
+        in_ports[uu::kSlidingWindowAttentionMaskParamName] = mask_port;
+        if (with_token_types) {
+            auto token_types = ov::get_tensor_impl(ov::Tensor(ov::element::i64, ov::Shape{4u}));
+            const std::vector<int64_t> values = {1, 1, 0, 0};
+            std::copy(values.begin(), values.end(), token_types->data<int64_t>());
+            auto token_port = make_param_port(ov::element::i64, ov::Shape{4u});
+            fake_request->bind(token_port, token_types);
+            in_ports[uu::kTokenTypeIdsParamName] = token_port;
+        }
+
+        uu::fill_sliding_window_attention_mask(fake_request, in_ports, 3u, 2u, 3u, false, true);
+
+        EXPECT_FLOAT_EQ(mask_at(mask, 0u, 0u), masked);
+        EXPECT_FLOAT_EQ(mask_at(mask, 0u, 1u), 0.f);
+        EXPECT_FLOAT_EQ(mask_at(mask, 0u, 2u), 0.f);
+        EXPECT_FLOAT_EQ(mask_at(mask, 0u, 4u), 0.f);
+        EXPECT_FLOAT_EQ(mask_at(mask, 0u, 5u), with_token_types ? 0.f : masked);
+        EXPECT_FLOAT_EQ(mask_at(mask, 1u, 1u), masked);
+        EXPECT_FLOAT_EQ(mask_at(mask, 1u, 2u), 0.f);
+        EXPECT_FLOAT_EQ(mask_at(mask, 1u, 4u), 0.f);
+        EXPECT_FLOAT_EQ(mask_at(mask, 1u, 5u), 0.f);
+        EXPECT_FLOAT_EQ(mask_at(mask, 2u, 0u), masked);
+        EXPECT_FLOAT_EQ(mask_at(mask, 2u, 6u), 0.f);
+    }
+}
+
 TEST_F(FillSlidingWindowAttentionMaskTest, TokenTypeIdsSizeMismatchThrows) {
     auto mask = make_mask_tensor(/*rows=*/3u, /*cols=*/7u, /*init_value=*/777.f);
 

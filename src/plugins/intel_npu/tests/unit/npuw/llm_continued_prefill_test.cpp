@@ -117,6 +117,10 @@ struct LLMContinuedPrefillTestAccess {
         return req.m_prefill_request->get_tensor(req.m_prefill_out_ports.at(output_name));
     }
 
+    static ov::SoPtr<ov::ITensor> generate_output(Request& req, const std::string& output_name) {
+        return req.m_kvcache_request->get_tensor(req.m_kvcache_out_ports.at(output_name));
+    }
+
     static ov::SoPtr<ov::ITensor> lm_head_input(Request& req) {
         return req.m_lm_head_request->get_tensor(req.m_lm_head_embed_port);
     }
@@ -126,9 +130,8 @@ struct LLMContinuedPrefillTestAccess {
             req.m_prefill_in_ports.at(ov::npuw::util::kLogitsSelectionIndicesParamName));
     }
 
-    static ov::SoPtr<ov::ITensor> generate_logits_selection_indices(Request& req) {
-        return req.m_kvcache_request->get_tensor(
-            req.m_kvcache_in_ports.at(ov::npuw::util::kLogitsSelectionIndicesParamName));
+    static bool has_generate_logits_selection_indices(Request& req) {
+        return req.m_kvcache_in_ports.count(ov::npuw::util::kLogitsSelectionIndicesParamName) != 0u;
     }
 
     static ov::SoPtr<ov::ITensor> logits(Request& req) {
@@ -142,6 +145,16 @@ struct LLMContinuedPrefillTestAccess {
                                          req.m_prefill_out_ports,
                                          num_tokens,
                                          req.m_npuw_llm_compiled_model->m_kvcache_desc.v_tensors_transposed_pre,
+                                         current_kv_position);
+    }
+
+    static void copy_generate_outputs_to_blocks(Request& req, uint32_t num_tokens, uint32_t current_kv_position) {
+        auto* strategy = block_strategy(req);
+        OPENVINO_ASSERT(strategy != nullptr, "Block-KV strategy is not initialized");
+        strategy->copy_outputs_to_blocks(req.m_kvcache_request,
+                                         req.m_kvcache_out_ports,
+                                         num_tokens,
+                                         req.m_npuw_llm_compiled_model->m_kvcache_desc.v_tensors_transposed_gen,
                                          current_kv_position);
     }
 };
@@ -179,9 +192,24 @@ class FakeSubCompiledModel final : public ov::npuw::ICompiledModel_v0 {
 public:
     FakeSubCompiledModel(const std::shared_ptr<ov::Model>& model,
                          const std::shared_ptr<const ov::IPlugin>& plugin,
-                         const ov::AnyMap&)
+                         const ov::AnyMap&,
+                         std::shared_ptr<std::vector<std::vector<int64_t>>> mask_snapshots)
         : ov::npuw::ICompiledModel_v0(model, plugin),
-          m_model(model) {}
+          m_model(model),
+          m_mask_snapshots(std::move(mask_snapshots)) {}
+
+    void capture_mask(const ov::ISyncInferRequest& request) const {
+        if (!m_mask_snapshots || m_model->get_friendly_name().find("_prefill") == std::string::npos) {
+            return;
+        }
+        const auto port = ov::npuw::util::find_port_by_name(inputs(), "attention_mask");
+        if (!port) {
+            return;
+        }
+        const auto mask = request.get_tensor(*port);
+        const auto* data = mask->data<int64_t>();
+        m_mask_snapshots->emplace_back(data, data + mask->get_size());
+    }
 
     void export_model(std::ostream&) const override {}
     std::shared_ptr<const ov::Model> get_runtime_model() const override {
@@ -222,6 +250,7 @@ public:
 
 private:
     std::shared_ptr<ov::Model> m_model;
+    std::shared_ptr<std::vector<std::vector<int64_t>>> m_mask_snapshots;
 };
 
 FakeSubInferRequest::FakeSubInferRequest(std::shared_ptr<const FakeSubCompiledModel> compiled_model)
@@ -238,6 +267,7 @@ FakeSubInferRequest::FakeSubInferRequest(std::shared_ptr<const FakeSubCompiledMo
 }
 
 void FakeSubInferRequest::infer() {
+    std::static_pointer_cast<const FakeSubCompiledModel>(get_compiled_model())->capture_mask(*this);
     for (const auto& output : get_compiled_model()->outputs()) {
         auto tensor = ov::ISyncInferRequest::get_tensor(output);
         if (output.get_any_name() == ov::npuw::LLMCompiledModel::layer_names::output_embeds) {
@@ -253,13 +283,19 @@ void FakeSubInferRequest::infer() {
 
 class ContinuedPrefillFactory {
 public:
+    explicit ContinuedPrefillFactory(std::shared_ptr<std::vector<std::vector<int64_t>>> mask_snapshots)
+        : m_mask_snapshots(std::move(mask_snapshots)) {}
+
     ov::npuw::LLMCompiledModel::CompiledModelFactory make_factory() {
-        return [](const std::shared_ptr<ov::Model>& model,
-                  const std::shared_ptr<const ov::IPlugin>& plugin,
-                  const ov::AnyMap& props) -> std::shared_ptr<ov::npuw::ICompiledModel_v0> {
-            return std::make_shared<FakeSubCompiledModel>(model, plugin, props);
+        return [snapshots = m_mask_snapshots](const std::shared_ptr<ov::Model>& model,
+                                              const std::shared_ptr<const ov::IPlugin>& plugin,
+                                              const ov::AnyMap& props) -> std::shared_ptr<ov::npuw::ICompiledModel_v0> {
+            return std::make_shared<FakeSubCompiledModel>(model, plugin, props, snapshots);
         };
     }
+
+private:
+    std::shared_ptr<std::vector<std::vector<int64_t>>> m_mask_snapshots;
 };
 
 // Delegates every strategy call to the real contiguous strategy but fails the
@@ -344,7 +380,8 @@ protected:
 
     void init(const ov::AnyMap& extra_props) {
         m_plugin = std::make_shared<NullPlugin>();
-        ContinuedPrefillFactory factory;
+        m_mask_snapshots = std::make_shared<std::vector<std::vector<int64_t>>>();
+        ContinuedPrefillFactory factory(m_mask_snapshots);
         ov::AnyMap props{{"NPUW_LLM", "YES"},
                          {"NPUW_DEVICES", "CPU"},
                          {"NPUW_LLM_MAX_PROMPT_LEN", "256"},
@@ -440,6 +477,7 @@ protected:
     std::shared_ptr<ov::IPlugin> m_plugin;
     std::shared_ptr<ov::npuw::LLMCompiledModel> m_compiled;
     std::unique_ptr<ov::npuw::LLMInferRequest> m_request;
+    std::shared_ptr<std::vector<std::vector<int64_t>>> m_mask_snapshots;
 };
 
 // A granted keep routes the next infer through the delta-only prefill: the
@@ -564,7 +602,7 @@ TEST_F(LLMContinuedPrefillTest, ShortTailChunkKeepsInputsAndKvSourceLeftAligned)
     ASSERT_EQ(position_ids->get_size(), 32u);
     EXPECT_EQ(position_ids->data<int64_t>()[0], last_token_position);
     for (size_t index = 1; index < position_ids->get_size(); ++index) {
-        EXPECT_EQ(position_ids->data<int64_t>()[index], 32 + index);
+        EXPECT_EQ(position_ids->data<int64_t>()[index], 0);
     }
 
     auto attention_mask = LLMContinuedPrefillTestAccess::prefill_attention_mask(req);
@@ -573,7 +611,15 @@ TEST_F(LLMContinuedPrefillTest, ShortTailChunkKeepsInputsAndKvSourceLeftAligned)
         std::all_of(attention_mask->data<int64_t>(), attention_mask->data<int64_t>() + prompt_len, [](int64_t value) {
             return value == 1;
         }));
+    const auto slot_offset = attention_mask->get_size() - 32u;
+    ASSERT_GT(slot_offset, prompt_len);
     EXPECT_TRUE(std::all_of(attention_mask->data<int64_t>() + prompt_len,
+                            attention_mask->data<int64_t>() + slot_offset,
+                            [](int64_t value) {
+                                return value == 0;
+                            }));
+    EXPECT_EQ(attention_mask->data<int64_t>()[slot_offset], 1);
+    EXPECT_TRUE(std::all_of(attention_mask->data<int64_t>() + slot_offset + 1u,
                             attention_mask->data<int64_t>() + attention_mask->get_size(),
                             [](int64_t value) {
                                 return value == 0;
@@ -603,6 +649,184 @@ TEST_F(LLMContinuedPrefillTest, ShortTailChunkKeepsInputsAndKvSourceLeftAligned)
         auto last_token =
             ov::npuw::util::make_tensor_slice(generate, generate_seq_dim(name), last_token_position, prompt_len);
         EXPECT_EQ(materialize_bytes(last_token), expected_kv_bytes.at(name)) << name;
+    }
+}
+
+TEST_F(LLMContinuedPrefillTest, PartialChunksStageTailMaskBeforeInference) {
+    constexpr size_t chunk_size = 32u;
+    for (const size_t final_tokens : {size_t{1}, chunk_size - 1u}) {
+        init({});
+        run_full_prefill(chunk_size * 2u + final_tokens);
+        ASSERT_EQ(m_mask_snapshots->size(), 3u);
+        for (size_t chunk = 0u; chunk < m_mask_snapshots->size(); ++chunk) {
+            const auto& mask = m_mask_snapshots->at(chunk);
+            const auto slot_offset = mask.size() - chunk_size;
+            const auto history_size = chunk * chunk_size;
+            const auto current_size = chunk == 2u ? final_tokens : chunk_size;
+            for (size_t index = 0u; index < mask.size(); ++index) {
+                const bool valid = index < history_size || (index >= slot_offset && index < slot_offset + current_size);
+                EXPECT_EQ(mask[index], valid ? 1 : 0) << "chunk=" << chunk << ", index=" << index;
+            }
+        }
+    }
+}
+
+TEST(LLMChunkedPrefillIntegrationTest, PartialChunksMatchWholePrefillAndGenerateOnCpu) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "CPU") == devices.end()) {
+        GTEST_SKIP() << "CPU plugin is required";
+    }
+    auto model = build_llm_test_model();
+    ov::AnyMap props{{"NPU_USE_NPUW", "YES"},
+                     {"NPUW_LLM", "YES"},
+                     {"NPUW_DEVICES", "CPU"},
+                     {"NPUW_ONLINE_PIPELINE", "NONE"},
+                     {"NPUW_LLM_MAX_PROMPT_LEN", "64"},
+                     {"NPUW_LLM_MIN_RESPONSE_LEN", "8"},
+                     {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                     {"NPUW_LLM_PREFILL_ATTENTION_HINT", "STATIC"},
+                     {"NPUW_LLM_GENERATE_ATTENTION_HINT", "STATIC"}};
+    props["NPUW_LLM_PREFILL_CHUNK_SIZE"] = "8";
+    auto chunked = core.compile_model(model, "NPU", props);
+    props["NPUW_LLM_PREFILL_CHUNK_SIZE"] = "0";
+    auto whole = core.compile_model(model, "NPU", props);
+
+    for (const size_t prompt_length : {size_t{9}, size_t{15}}) {
+        auto chunked_request = chunked.create_infer_request();
+        auto whole_request = whole.create_infer_request();
+        for (size_t step = 0u; step < 2u; ++step) {
+            const size_t tokens = step == 0u ? prompt_length : 1u;
+            const size_t past = step == 0u ? 0u : prompt_length;
+            auto input_ids = make_i64_iota({1, tokens}, static_cast<int64_t>(1u + past));
+            auto positions = make_i64_iota({1, tokens}, static_cast<int64_t>(past));
+            auto mask = make_i64({1, past + tokens}, 1);
+            ov::Tensor beam(ov::element::i32, ov::Shape{1});
+            beam.data<int32_t>()[0] = 0;
+            for (auto* request : {&chunked_request, &whole_request}) {
+                request->set_tensor("input_ids", input_ids);
+                request->set_tensor("position_ids", positions);
+                request->set_tensor("attention_mask", mask);
+                request->set_tensor("beam_idx", beam);
+                request->infer();
+            }
+            const auto actual = chunked_request.get_tensor("logits");
+            const auto expected = whole_request.get_tensor("logits");
+            ASSERT_EQ(actual.get_shape(), expected.get_shape());
+            ASSERT_EQ(actual.get_element_type(), ov::element::f32);
+            for (size_t index = 0u; index < actual.get_size(); ++index) {
+                ASSERT_NEAR(actual.data<const float>()[index], expected.data<const float>()[index], 1e-3f)
+                    << "prompt=" << prompt_length << ", step=" << step << ", index=" << index;
+            }
+        }
+    }
+}
+
+TEST(LLMChunkedPrefillIntegrationTest, HybridPartialChunksMatchDynamicCpuThroughGenerate) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "CPU") == devices.end()) {
+        GTEST_SKIP() << "CPU plugin is required";
+    }
+    const std::vector<std::pair<std::string, std::shared_ptr<ov::Model>>> models{
+        {"hybrid", ov::test::npuw::build_hybrid_llm_test_model()},
+        {"short-conv", ov::test::npuw::build_lfm2_llm_test_model()}};
+    ov::AnyMap props{{"NPU_USE_NPUW", "YES"},
+                     {"NPUW_LLM", "YES"},
+                     {"NPUW_DEVICES", "CPU"},
+                     {"NPUW_ONLINE_PIPELINE", "NONE"},
+                     {"NPUW_LLM_MAX_PROMPT_LEN", "64"},
+                     {"NPUW_LLM_MIN_RESPONSE_LEN", "8"},
+                     {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                     {"NPUW_LLM_PREFILL_CHUNK_SIZE", "8"},
+                     {"NPUW_LLM_PREFILL_ATTENTION_HINT", "STATIC"},
+                     {"NPUW_LLM_GENERATE_ATTENTION_HINT", "STATIC"},
+                     {ov::hint::inference_precision.name(), ov::element::f32}};
+    for (const auto& entry : models) {
+        SCOPED_TRACE(entry.first);
+        auto chunked = core.compile_model(entry.second, "NPU", props);
+        auto reference = core.compile_model(entry.second, "CPU", ov::hint::inference_precision(ov::element::f32));
+        for (const size_t prompt_length : {size_t{9}, size_t{15}}) {
+            auto actual_request = chunked.create_infer_request();
+            auto reference_request = reference.create_infer_request();
+            for (size_t step = 0; step < 2; ++step) {
+                const size_t tokens = step == 0 ? prompt_length : 1;
+                const size_t past = step == 0 ? 0 : prompt_length;
+                auto input_ids = make_i64_iota({1, tokens}, static_cast<int64_t>(1 + past));
+                auto positions = make_i64_iota({1, tokens}, static_cast<int64_t>(past));
+                auto mask = make_i64({1, past + tokens}, 1);
+                ov::Tensor beam(ov::element::i32, ov::Shape{1});
+                beam.data<int32_t>()[0] = 0;
+                for (auto* request : {&actual_request, &reference_request}) {
+                    request->set_tensor("input_ids", input_ids);
+                    request->set_tensor("position_ids", positions);
+                    request->set_tensor("attention_mask", mask);
+                    request->set_tensor("beam_idx", beam);
+                    request->infer();
+                }
+                const auto actual = actual_request.get_tensor("logits");
+                const auto expected = reference_request.get_tensor("logits");
+                const size_t vocab = expected.get_shape().back();
+                ASSERT_EQ(actual.get_size(), vocab);
+                ASSERT_GE(expected.get_size(), vocab);
+                const auto* expected_last = expected.data<const float>() + expected.get_size() - vocab;
+                for (size_t index = 0; index < vocab; ++index) {
+                    ASSERT_NEAR(actual.data<const float>()[index], expected_last[index], 1e-3f)
+                        << "prompt=" << prompt_length << ", step=" << step << ", index=" << index;
+                }
+            }
+        }
+    }
+}
+
+TEST(LLMChunkedPrefillIntegrationTest, ShortMultiTokenGenerateMatchesDynamicCpuAndKeepsKv) {
+    ov::Core core;
+    const auto devices = core.get_available_devices();
+    if (std::find(devices.begin(), devices.end(), "CPU") == devices.end()) {
+        GTEST_SKIP() << "CPU plugin is required";
+    }
+    auto model = build_llm_test_model();
+    const ov::AnyMap props{{"NPU_USE_NPUW", "YES"},
+                           {"NPUW_LLM", "YES"},
+                           {"NPUW_DEVICES", "CPU"},
+                           {"NPUW_ONLINE_PIPELINE", "NONE"},
+                           {"NPUW_LLM_MAX_PROMPT_LEN", "64"},
+                           {"NPUW_LLM_MIN_RESPONSE_LEN", "8"},
+                           {"NPUW_LLM_PREFILL_HINT", "DYNAMIC"},
+                           {"NPUW_LLM_PREFILL_CHUNK_SIZE", "8"},
+                           {"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "4"},
+                           {"NPUW_LLM_PREFILL_ATTENTION_HINT", "STATIC"},
+                           {"NPUW_LLM_GENERATE_ATTENTION_HINT", "STATIC"},
+                           {ov::hint::inference_precision.name(), ov::element::f32}};
+    auto actual_request = core.compile_model(model, "NPU", props).create_infer_request();
+    auto reference_request =
+        core.compile_model(model, "CPU", ov::hint::inference_precision(ov::element::f32)).create_infer_request();
+    size_t past = 0;
+    for (const size_t tokens : {size_t{9}, size_t{2}, size_t{1}}) {
+        auto input_ids = make_i64_iota({1, tokens}, static_cast<int64_t>(1 + past));
+        auto positions = make_i64_iota({1, tokens}, static_cast<int64_t>(past));
+        auto mask = make_i64({1, past + tokens}, 1);
+        ov::Tensor beam(ov::element::i32, ov::Shape{1});
+        beam.data<int32_t>()[0] = 0;
+        for (auto* request : {&actual_request, &reference_request}) {
+            request->set_tensor("input_ids", input_ids);
+            request->set_tensor("position_ids", positions);
+            request->set_tensor("attention_mask", mask);
+            request->set_tensor("beam_idx", beam);
+            request->infer();
+        }
+        const auto actual = actual_request.get_tensor("logits");
+        const auto expected = reference_request.get_tensor("logits");
+        const size_t count = (past == 0 ? 1u : tokens) * expected.get_shape().back();
+        ASSERT_GE(actual.get_size(), count);
+        ASSERT_GE(expected.get_size(), count);
+        const auto* actual_tail = actual.data<const float>() + actual.get_size() - count;
+        const auto* expected_tail = expected.data<const float>() + expected.get_size() - count;
+        for (size_t index = 0; index < count; ++index) {
+            ASSERT_NEAR(actual_tail[index], expected_tail[index], 1e-3f)
+                << "past=" << past << ", tokens=" << tokens << ", index=" << index;
+        }
+        past += tokens;
     }
 }
 
@@ -714,16 +938,13 @@ TEST_F(LLMContinuedPrefillTest, WholePrefillStagesExactFusedHeadSelectionIndices
     EXPECT_EQ(LLMContinuedPrefillTestAccess::logits(request())->get_shape(), (ov::Shape{1, 8, 256}));
 }
 
-TEST_F(LLMContinuedPrefillTest, GenerateStagesNewestTokenAtLastSelectionIndex) {
+TEST_F(LLMContinuedPrefillTest, GenerateKeepsRightAlignedOutputRows) {
     init({{"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "4"}});
 
     run_full_prefill(65u);
     run_generate_step(65u, 3u);
 
-    auto indices = LLMContinuedPrefillTestAccess::generate_logits_selection_indices(request());
-    ASSERT_EQ(indices->get_shape(), (ov::Shape{8}));
-    EXPECT_THAT(std::vector<int64_t>(indices->data<int64_t>(), indices->data<int64_t>() + indices->get_size()),
-                ::testing::ElementsAre(0, 0, 0, 0, 0, 0, 1, 2));
+    EXPECT_FALSE(LLMContinuedPrefillTestAccess::has_generate_logits_selection_indices(request()));
 }
 
 // A preflight rejection mutates nothing and leaves the command pending, so a
@@ -978,6 +1199,57 @@ TEST_F(LLMBlockContinuedPrefillTest, ShortPrefillCopyReadsLeftAlignedKvOutput) {
 
         expect_copied_token("key", false, layer_managers.key_manager);
         expect_copied_token("value", true, layer_managers.value_manager);
+    }
+}
+
+TEST_F(LLMBlockContinuedPrefillTest, ShortGenerateCopyReadsRightAlignedKvOutput) {
+    init({{"NPUW_LLM_PREFILL_ATTENTION_HINT", "PYRAMID"},
+          {"NPUW_LLM_GENERATE_ATTENTION_HINT", "PYRAMID"},
+          {"NPUW_LLM_ENABLE_BLOCK_BASED_KV_CACHE", "YES"},
+          {"NPUW_LLM_MAX_GENERATION_TOKEN_LEN", "4"}});
+    auto& req = request();
+    auto* strategy = LLMContinuedPrefillTestAccess::block_strategy(req);
+    ASSERT_NE(strategy, nullptr);
+    constexpr uint32_t block_size = 32u;
+    constexpr uint32_t num_tokens = 2u;
+    run_full_prefill(block_size);
+
+    std::unordered_map<std::string, std::vector<uint8_t>> expected;
+    uint8_t seed = 17u;
+    const auto& desc = LLMContinuedPrefillTestAccess::desc(req);
+    for (const auto& [layer_idx, managers] : LLMContinuedPrefillTestAccess::block_managers(*strategy)) {
+        for (const bool is_value : {false, true}) {
+            if (!(is_value ? managers.value_manager : managers.key_manager)) {
+                continue;
+            }
+            const std::string name = "present." + std::to_string(layer_idx) + (is_value ? ".value" : ".key");
+            const auto output = LLMContinuedPrefillTestAccess::generate_output(req, name);
+            const uint32_t dim = is_value && desc.v_tensors_transposed_gen ? 3u : desc.dim;
+            const auto width = static_cast<uint32_t>(output->get_shape()[dim]);
+            ASSERT_GE(width, 2u * num_tokens);
+            auto padding = ov::npuw::util::make_tensor_slice(output, dim, 0u, num_tokens);
+            auto valid = ov::npuw::util::make_tensor_slice(output, dim, width - num_tokens, width);
+            fill_tensor_pattern(padding, seed);
+            fill_tensor_pattern(valid, static_cast<uint8_t>(seed + 1u));
+            expected.emplace(name, materialize_bytes(valid));
+            seed = static_cast<uint8_t>(seed + 31u);
+        }
+    }
+    LLMContinuedPrefillTestAccess::copy_generate_outputs_to_blocks(req, num_tokens, block_size);
+    for (const auto& [layer_idx, managers] : LLMContinuedPrefillTestAccess::block_managers(*strategy)) {
+        for (const bool is_value : {false, true}) {
+            const auto& manager = is_value ? managers.value_manager : managers.key_manager;
+            if (!manager) {
+                continue;
+            }
+            const std::string name = "present." + std::to_string(layer_idx) + (is_value ? ".value" : ".key");
+            const auto allocated = manager->get_allocated_blocks();
+            ASSERT_EQ(allocated.size(), 2u);
+            const uint32_t dim = is_value && desc.v_tensors_transposed_gen ? 3u : desc.dim;
+            const auto copied =
+                ov::npuw::util::make_tensor_slice(manager->get_block_tensor(allocated.back()), dim, 0u, num_tokens);
+            EXPECT_EQ(materialize_bytes(copied), expected.at(name)) << name;
+        }
     }
 }
 

@@ -48,6 +48,21 @@ TEST(Eagle3AlignmentTest, PartialDraftHiddenStateUsesLeftRows) {
     EXPECT_FLOAT_EQ(destination.data<float>()[3], 0.f);
 }
 
+TEST(Eagle3AlignmentTest, ShortGenerateHiddenStateUsesRightRows) {
+    ov::Tensor source(ov::element::f32, ov::Shape{1, 2, 1});
+    source.data<float>()[0] = 10.f;
+    source.data<float>()[1] = 20.f;
+    ov::Tensor destination(ov::element::f32, ov::Shape{1, 4, 1});
+    std::fill_n(destination.data<float>(), destination.get_size(), 99.f);
+
+    ov::npuw::util::pad_eagle3_hidden_state(ov::get_tensor_impl(source), ov::get_tensor_impl(destination), true);
+
+    EXPECT_FLOAT_EQ(destination.data<float>()[0], 0.f);
+    EXPECT_FLOAT_EQ(destination.data<float>()[1], 0.f);
+    EXPECT_FLOAT_EQ(destination.data<float>()[2], 10.f);
+    EXPECT_FLOAT_EQ(destination.data<float>()[3], 20.f);
+}
+
 TEST(Eagle3AlignmentTest, PartialDraftAndTargetOutputsUseOnlyLeftRows) {
     for (const auto role : {ov::npuw::Eagle3ModelRole::Draft, ov::npuw::Eagle3ModelRole::Target}) {
         SCOPED_TRACE(role == ov::npuw::Eagle3ModelRole::Draft ? "Draft" : "Target");

@@ -21,13 +21,16 @@
 #include "npuw_transformations/kv_axes_position.hpp"
 #include "npuw_transformations/optimize_lincache_layout.hpp"
 #include "npuw_transformations/reshape_to_static.hpp"
+#include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/exp.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/negative.hpp"
 #include "openvino/op/scatter_update.hpp"
+#include "openvino/op/slice.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/openvino.hpp"
 #include "openvino/pass/stateful_to_stateless.hpp"
@@ -67,22 +70,21 @@ protected:
             std::memset(tensor.data(), 0, tensor.get_byte_size());
             if (name == "input_ids") {
                 auto* ids = tensor.data<int64_t>();
-                // Real tokens right-aligned, `padding` pad tokens in front of them.
-                for (uint32_t i = padding; i < chunk; ++i) {
-                    ids[i] = 3 + 7 * (i - padding);
+                for (uint32_t i = 0; i < chunk - padding; ++i) {
+                    ids[i] = 3 + 7 * i;
                 }
             } else if (name == "attention_mask") {
                 auto* mask = tensor.data<int64_t>();
                 for (uint32_t i = 0; i < kStored; ++i) {
                     mask[i] = 1;
                 }
-                for (uint32_t i = kTotal - chunk + padding; i < kTotal; ++i) {
+                for (uint32_t i = kTotal - chunk; i < kTotal - padding; ++i) {
                     mask[i] = 1;
                 }
             } else if (name == "position_ids") {
                 auto* pos = tensor.data<int64_t>();
-                for (uint32_t i = padding; i < chunk; ++i) {
-                    pos[i] = kStored + i - padding;
+                for (uint32_t i = 0; i < chunk - padding; ++i) {
+                    pos[i] = kStored + i;
                 }
             } else if (lincache_past.count(name)) {
                 lincache_past.at(name).copy_to(tensor);
@@ -306,12 +308,13 @@ TEST_F(MaskLinearAttentionPaddingTest, HybridModelIsRewrittenForAnyChunkLength) 
     for (const uint32_t chunk : {4u, 8u, 16u}) {
         auto model = make_static(base, chunk);
         const auto scatters_before = count_ops<ov::op::v3::ScatterUpdate>(model);
+        const auto gathers_before = count_ops<ov::op::v8::Gather>(model);
 
         ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model)) << "chunk " << chunk;
         ASSERT_NO_THROW(model->validate_nodes_and_infer_types());
 
-        // One ScatterUpdate writing the history per conv state.
-        EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model) - scatters_before, n_conv) << "chunk " << chunk;
+        EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model), scatters_before) << "chunk " << chunk;
+        EXPECT_EQ(count_ops<ov::op::v8::Gather>(model) - gathers_before, n_conv) << "chunk " << chunk;
 
         // g and beta of every recurrence Loop are masked.
         EXPECT_EQ(count_masked_loop_inputs(model), 2u * n_ssm) << "chunk " << chunk;
@@ -338,8 +341,57 @@ TEST_F(MaskLinearAttentionPaddingTest, ShortConvModelWithoutSsmIsRewritten) {
     ASSERT_EQ(count_inputs(model, "cache_params.past.ssm"), 0u);
 
     const auto scatters_before = count_ops<ov::op::v3::ScatterUpdate>(model);
+    const auto gathers_before = count_ops<ov::op::v8::Gather>(model);
     ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
-    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model) - scatters_before, n_conv);
+    EXPECT_EQ(count_ops<ov::op::v3::ScatterUpdate>(model), scatters_before);
+    EXPECT_EQ(count_ops<ov::op::v8::Gather>(model) - gathers_before, n_conv);
+}
+
+TEST_F(MaskLinearAttentionPaddingTest, PartialChunkKeepsConvInputAndSelectsValidState) {
+    auto past = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 4});
+    past->output(0).set_names({"cache_params.past.conv.0"});
+    auto current = std::make_shared<ov::op::v0::Parameter>(ov::element::f32, ov::Shape{1, 1, 4});
+    auto mask = std::make_shared<ov::op::v0::Parameter>(ov::element::i64, ov::Shape{1, 8});
+    mask->output(0).set_names({"attention_mask"});
+    const auto constant = [](int64_t value) {
+        return ov::op::v0::Constant::create(ov::element::i64, ov::Shape{1}, {value});
+    };
+    auto concat = std::make_shared<ov::op::v0::Concat>(ov::OutputVector{past, current}, 2);
+    auto slice = std::make_shared<ov::op::v8::Slice>(concat,
+                                                     constant(-4),
+                                                     constant(std::numeric_limits<int64_t>::max()),
+                                                     constant(1),
+                                                     constant(2));
+    auto present = std::make_shared<ov::op::v0::Result>(slice);
+    present->output(0).set_names({"cache_params.present.conv.0"});
+    auto model = std::make_shared<ov::Model>(ov::ResultVector{std::make_shared<ov::op::v0::Result>(concat), present},
+                                             ov::ParameterVector{past, current, mask});
+    auto other_slice = std::make_shared<ov::op::v8::Slice>(concat, constant(0), constant(4), constant(1), constant(2));
+    auto other_present = std::make_shared<ov::op::v0::Result>(other_slice);
+    other_present->output(0).set_names({"cache_params.present.conv.0"});
+    auto other_model =
+        std::make_shared<ov::Model>(ov::ResultVector{other_present}, ov::ParameterVector{past, current, mask});
+    EXPECT_FALSE(ov::npuw::MaskLinearAttentionPadding().run_on_model(other_model));
+    ASSERT_TRUE(ov::npuw::MaskLinearAttentionPadding().run_on_model(model));
+
+    for (const size_t valid_tokens : {1u, 3u, 4u}) {
+        ov::Tensor past_tensor(ov::element::f32, ov::Shape{1, 1, 4});
+        ov::Tensor current_tensor(ov::element::f32, ov::Shape{1, 1, 4});
+        ov::Tensor mask_tensor(ov::element::i64, ov::Shape{1, 8});
+        for (size_t index = 0; index < 4u; ++index) {
+            past_tensor.data<float>()[index] = static_cast<float>(10u + index);
+            current_tensor.data<float>()[index] = static_cast<float>(20u + index);
+            mask_tensor.data<int64_t>()[index] = 1;
+            mask_tensor.data<int64_t>()[4u + index] = index < valid_tokens ? 1 : 0;
+        }
+        ov::TensorVector outputs{ov::Tensor(ov::element::f32, ov::Shape{1, 1, 8}),
+                                 ov::Tensor(ov::element::f32, ov::Shape{1, 1, 4})};
+        ASSERT_TRUE(model->evaluate(outputs, {past_tensor, current_tensor, mask_tensor}));
+        const std::vector<float> concat_values{10.f, 11.f, 12.f, 13.f, 20.f, 21.f, 22.f, 23.f};
+        EXPECT_EQ(std::vector<float>(outputs[0].data<float>(), outputs[0].data<float>() + 8u), concat_values);
+        EXPECT_EQ(std::vector<float>(outputs[1].data<float>(), outputs[1].data<float>() + 4u),
+                  std::vector<float>(concat_values.begin() + valid_tokens, concat_values.begin() + valid_tokens + 4u));
+    }
 }
 
 TEST_F(MaskLinearAttentionPaddingTest, ModelWithoutLinearAttentionIsUntouched) {
@@ -495,16 +547,17 @@ TEST_P(MaskLinearAttentionPaddingNumericsTest, PaddedChunkMatchesUnpaddedChunk) 
     for (const auto& [name, expected] : reference) {
         ASSERT_TRUE(padded.count(name)) << name;
         if (name == "logits") {
-            // Compare the last position only: the earlier ones belong to different chunk layouts.
             const auto vocab = expected.get_shape().back();
-            const auto last = [&](const ov::Tensor& t) {
-                return ov::Tensor(t,
-                                  ov::Coordinate{0, t.get_shape()[1] - 1, 0},
-                                  ov::Coordinate{1, t.get_shape()[1], vocab});
+            const auto selected = [&](const ov::Tensor& t, size_t index) {
+                return ov::Tensor(t, ov::Coordinate{0, index, 0}, ov::Coordinate{1, index + 1u, vocab});
             };
-            diff_with_pass = std::max(diff_with_pass, max_abs_diff(last(expected), last(padded.at(name))));
-            diff_without_pass =
-                std::max(diff_without_pass, max_abs_diff(last(expected), last(padded_without_pass.at(name))));
+            const auto last_valid = chunk - padding - 1u;
+            diff_with_pass =
+                std::max(diff_with_pass,
+                         max_abs_diff(selected(expected, last_valid), selected(padded.at(name), last_valid)));
+            diff_without_pass = std::max(
+                diff_without_pass,
+                max_abs_diff(selected(expected, last_valid), selected(padded_without_pass.at(name), last_valid)));
         } else {
             EXPECT_LT(max_abs_diff(expected, padded.at(name)), 1e-4f) << name;
             diff_without_pass = std::max(diff_without_pass, max_abs_diff(expected, padded_without_pass.at(name)));

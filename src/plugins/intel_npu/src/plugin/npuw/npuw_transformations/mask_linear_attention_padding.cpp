@@ -14,19 +14,19 @@
 
 #include "../logging.hpp"
 #include "../util.hpp"
+#include "openvino/core/graph_util.hpp"
 #include "openvino/core/validation_util.hpp"
 #include "openvino/op/add.hpp"
 #include "openvino/op/concat.hpp"
 #include "openvino/op/constant.hpp"
 #include "openvino/op/convert.hpp"
 #include "openvino/op/exp.hpp"
+#include "openvino/op/gather.hpp"
 #include "openvino/op/loop.hpp"
 #include "openvino/op/multiply.hpp"
 #include "openvino/op/parameter.hpp"
 #include "openvino/op/reduce_sum.hpp"
-#include "openvino/op/scatter_update.hpp"
 #include "openvino/op/slice.hpp"
-#include "openvino/op/subtract.hpp"
 #include "openvino/op/transpose.hpp"
 #include "openvino/op/unsqueeze.hpp"
 #include "right_align_mask_slice_for_conv.hpp"
@@ -272,17 +272,60 @@ std::shared_ptr<opv0::Constant> i64_vector(int64_t value) {
     return i64_const({value}, ov::Shape{1});
 }
 
-// Columns of the conv input that receive the history: pad + [0, K). The real tokens of the chunk start at
-// column K + pad of the Concat, so writing the history there puts it right in front of them:
-//   [h0 h1 h2 h3 | 0 0 x2 x3] -> [h0 h1 h0 h1 h2 h3 x2 x3]  (K = 4, L = 4, pad = 2).
-// The leading `pad` columns keep whatever they held: they only reach the convolution outputs of the padded
-// positions, which are identity steps for the ssm state and are masked out everywhere else.
-ov::Output<ov::Node> make_history_columns(const ov::Output<ov::Node>& pad, size_t kernel) {
+ov::Output<ov::Node> make_cache_columns(const ov::Output<ov::Node>& valid_tokens, size_t kernel) {
     std::vector<int64_t> offsets(kernel);
     for (size_t i = 0; i < kernel; ++i) {
         offsets[i] = static_cast<int64_t>(i);
     }
-    return std::make_shared<opv1::Add>(pad, i64_const(offsets, ov::Shape{kernel}))->output(0);
+    return std::make_shared<opv1::Add>(valid_tokens, i64_const(offsets, ov::Shape{kernel}))->output(0);
+}
+
+std::shared_ptr<opv8::Slice> find_conv_state_slice(const std::shared_ptr<ov::Model>& model, const ConvSite& site) {
+    for (const auto& past_name : site.state->output(0).get_names()) {
+        if (!ov::npuw::util::matchLinCacheString(past_name, "past")) {
+            continue;
+        }
+        auto present_name = past_name;
+        present_name.replace(present_name.find(".past."), 6u, ".present.");
+        for (const auto& result : model->get_results()) {
+            if (result->output(0).get_names().count(present_name) == 0u) {
+                continue;
+            }
+            auto node = result->input_value(0).get_node_shared_ptr();
+            while (ov::is_type<opv0::Convert>(node) || ov::is_type<opv1::Transpose>(node)) {
+                node = node->input_value(0).get_node_shared_ptr();
+            }
+            const auto slice = ov::as_type_ptr<opv8::Slice>(node);
+            if (slice && slice->input_value(0).get_node() == site.concat.get() &&
+                slice->get_output_partial_shape(0).is_static() &&
+                slice->get_output_shape(0).at(kSeqAxis) == site.kernel) {
+                if (slice->get_input_size() != 5u) {
+                    continue;
+                }
+                const auto start = ov::util::get_constant_from_source(slice->input_value(1));
+                const auto stop = ov::util::get_constant_from_source(slice->input_value(2));
+                const auto step = ov::util::get_constant_from_source(slice->input_value(3));
+                const auto axis = ov::util::get_constant_from_source(slice->input_value(4));
+                if (!start || !stop || !step || !axis || ov::shape_size(start->get_shape()) != 1u ||
+                    ov::shape_size(stop->get_shape()) != 1u || ov::shape_size(step->get_shape()) != 1u ||
+                    ov::shape_size(axis->get_shape()) != 1u) {
+                    continue;
+                }
+                const int64_t total = static_cast<int64_t>(site.kernel + site.seq_len);
+                const auto normalize = [total](int64_t value) {
+                    return std::clamp(value < 0 ? value + total : value, int64_t{0}, total);
+                };
+                const int64_t axis_value = axis->cast_vector<int64_t>()[0];
+                if ((axis_value == static_cast<int64_t>(kSeqAxis) || axis_value == -1) &&
+                    step->cast_vector<int64_t>()[0] == 1 &&
+                    normalize(start->cast_vector<int64_t>()[0]) == static_cast<int64_t>(site.seq_len) &&
+                    normalize(stop->cast_vector<int64_t>()[0]) == total) {
+                    return slice;
+                }
+            }
+        }
+    }
+    return nullptr;
 }
 
 }  // namespace
@@ -349,7 +392,17 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
         return false;
     }
 
-    // Mask of the chunk: the last L columns of the attention mask. The padding is at its beginning.
+    std::vector<std::shared_ptr<opv8::Slice>> conv_state_slices;
+    for (const auto& site : conv_sites) {
+        auto slice = find_conv_state_slice(model, site);
+        if (!slice) {
+            LOG_WARN("MaskLinearAttentionPadding: conv state output is not a supported slice; model left unchanged");
+            return false;
+        }
+        conv_state_slices.push_back(std::move(slice));
+    }
+
+    // Mask of the chunk: the last L columns of the attention mask.
     const int64_t total = attention_mask->get_partial_shape()[1].get_length();
     const int64_t len = static_cast<int64_t>(*seq_len);
     const auto chunk_mask = std::make_shared<opv8::Slice>(attention_mask,
@@ -359,26 +412,18 @@ bool ov::npuw::MaskLinearAttentionPadding::run_on_model(const std::shared_ptr<ov
                                                           i64_vector(1));
     chunk_mask->set_friendly_name("lincache_chunk_mask");
     const auto valid_tokens = std::make_shared<opv1::ReduceSum>(chunk_mask, i64_const({0, 1}, ov::Shape{2}), false);
-    const auto pad = std::make_shared<opv1::Subtract>(i64_scalar(len), valid_tokens);
-
     std::map<size_t, ov::Output<ov::Node>> columns_by_kernel;
     const auto seq_axis = i64_scalar(static_cast<int64_t>(kSeqAxis));
-    for (const auto& site : conv_sites) {
+    for (size_t index = 0u; index < conv_sites.size(); ++index) {
+        const auto& site = conv_sites[index];
         auto columns_it = columns_by_kernel.find(site.kernel);
         if (columns_it == columns_by_kernel.end()) {
-            columns_it = columns_by_kernel.emplace(site.kernel, make_history_columns(pad, site.kernel)).first;
+            columns_it = columns_by_kernel.emplace(site.kernel, make_cache_columns(valid_tokens, site.kernel)).first;
         }
-
-        // The history [B, C, K] is written over K columns of the Concat, nothing else of it is touched.
-        const auto consumers = site.concat->output(0).get_target_inputs();
-        const auto reordered = std::make_shared<ov::op::v3::ScatterUpdate>(site.concat,
-                                                                           columns_it->second,
-                                                                           site.concat->input_value(0),
-                                                                           seq_axis);
-        reordered->set_friendly_name(site.concat->get_friendly_name() + "/pad_aware");
-        for (auto consumer : consumers) {
-            consumer.replace_source_output(reordered);
-        }
+        const auto state = std::make_shared<ov::op::v8::Gather>(site.concat, columns_it->second, seq_axis);
+        state->set_friendly_name(conv_state_slices[index]->get_friendly_name());
+        ov::copy_runtime_info(conv_state_slices[index], state);
+        ov::replace_node(conv_state_slices[index], state);
     }
 
     if (!ssm_sites.empty()) {

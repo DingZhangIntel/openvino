@@ -169,8 +169,7 @@ TEST_F(LLMCompiledModelGraphOptionsTest, SharedHeadAddsHeadModelAndSelectsPrefil
     EXPECT_GE(count_ops<ov::op::v8::Gather>(prefill->model), 1u);
 
     const auto& generate = require_call_containing(recorder, "_kv");
-    EXPECT_TRUE(find_input(generate.model, ov::npuw::util::kLogitsSelectionIndicesParamName).has_value());
-    EXPECT_GE(count_ops<ov::op::v8::Gather>(generate.model), 1u);
+    EXPECT_FALSE(find_input(generate.model, ov::npuw::util::kLogitsSelectionIndicesParamName).has_value());
 }
 
 TEST_F(LLMCompiledModelGraphOptionsTest, SharedHeadWithDivideTerminalKeepsDivideInHead) {
